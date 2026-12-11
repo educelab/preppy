@@ -25,19 +25,21 @@ def _mesh(path: Path, texture: bool = True) -> Path:
 
 
 def _args(inputs, tmp_path, **over):
-    ns = Namespace(inputs=[str(i) for i in inputs],
-                   output=str(tmp_path / 'config.json'),
-                   data_root=str(tmp_path), group_by='folder', separator='_',
-                   yes=True, append=False, force=False, credit=None, date=None,
-                   nodata_fill=None, units=None)
-    for k, v in over.items():
-        setattr(ns, k, v)
-    return ns
+    defaults = dict(inputs=[str(i) for i in inputs],
+                    output=str(tmp_path / 'config.json'),
+                    data_root=str(tmp_path), group_by='folder', separator='_',
+                    yes=True, append=False, force=False, credit=None,
+                    date=None, nodata_fill=None, units=None)
+    return Namespace(**{**defaults, **over})
 
 
 def _scripted(answers):
     it = iter(answers)
     return make_config.Prompter(input_fn=lambda _prompt: next(it))
+
+
+def _yes():
+    return make_config.Prompter(assume_yes=True)
 
 
 def test_slugify():
@@ -121,7 +123,7 @@ def test_run_with_yes_builds_valid_config(tmp_path):
     _mesh(tmp_path / 'frag01' / 'frag01_rgb.obj')
     _mesh(tmp_path / 'frag01' / 'frag01_ir.obj')
     args = _args([tmp_path], tmp_path, credit='(c) UK', nodata_fill='ff7f00')
-    config = make_config.run(args, make_config.Prompter(assume_yes=True))
+    config = make_config.run(args, _yes())
     assert config == [{
         'id': 'frag01', 'title': 'frag01', 'credit': '(c) UK',
         'nodataFill': '#FF7F00',
@@ -162,7 +164,7 @@ def test_run_refuses_existing_output_without_flag(tmp_path):
     (tmp_path / 'config.json').write_text('[]')
     with pytest.raises(SystemExit, match='already exists'):
         make_config.run(_args([tmp_path / 'a'], tmp_path),
-                        make_config.Prompter(assume_yes=True))
+                        _yes())
 
 
 def test_run_append_avoids_existing_ids(tmp_path):
@@ -171,14 +173,14 @@ def test_run_append_avoids_existing_ids(tmp_path):
                  'variants': [{'suffix': 's', 'obj': 'x.obj'}]}]
     (tmp_path / 'config.json').write_text(json.dumps(existing))
     config = make_config.run(_args([tmp_path / 'a'], tmp_path, append=True),
-                             make_config.Prompter(assume_yes=True))
+                             _yes())
     assert [o['id'] for o in config] == ['a', 'a-2']
 
 
 def test_run_warns_about_broken_material_chain(tmp_path, capsys):
     _mesh(tmp_path / 'a' / 'm.obj', texture=False)
     make_config.run(_args([tmp_path / 'a'], tmp_path),
-                    make_config.Prompter(assume_yes=True))
+                    _yes())
     assert 'texture not found' in capsys.readouterr().err
 
 
@@ -194,7 +196,7 @@ def test_expand_inputs_rejects_missing_and_non_obj(tmp_path):
 def test_run_stops_on_missing_input(tmp_path):
     with pytest.raises(SystemExit, match='no such file or folder'):
         make_config.run(_args([tmp_path / 'nothing'], tmp_path),
-                        make_config.Prompter(assume_yes=True))
+                        _yes())
     assert not (tmp_path / 'config.json').exists()
 
 
@@ -247,7 +249,7 @@ def test_append_steps_around_existing_prefix(tmp_path):
     (tmp_path / 'config.json').write_text(json.dumps(existing))
     config = make_config.run(_args([tmp_path / 'frag01'], tmp_path,
                                    append=True),
-                             make_config.Prompter(assume_yes=True))
+                             _yes())
     assert [o['id'] for o in config] == ['A1', 'frag01-2']
 
 
@@ -294,12 +296,19 @@ def test_check_obj_reports_undecodable_mtllib(tmp_path):
 
 
 def test_clear_at_required_prompt_reasks_and_dot_ids_rejected(capsys):
-    answers = iter(['-', '..', 'ok'])
-    prompter = make_config.Prompter(input_fn=lambda _p: next(answers))
-    value = prompter.ask('Object ID', None, required=True,
-                         convert=make_config._url_safe(set(), 'Object ID', ''))
+    value = _scripted(['-', '..', 'ok']).ask(
+        'Object ID', None, required=True,
+        convert=make_config._url_safe({}, 'Object ID', ''))
     assert value == 'ok'
     out = capsys.readouterr().out
     assert 'Object ID is required.' in out
     assert "can't be only dots" in out
     assert not cb.is_url_safe('..') and cb.slugify('..') == 'item'
+
+
+def test_validate_checks_nodata_fill():
+    cfg = [{'id': 'A', 'title': 'T', 'nodataFill': 'orange', 'variants': [
+        {'suffix': 's', 'obj': 'a.obj', 'nodataFill': None},
+        {'suffix': 't', 'obj': 'b.obj', 'nodataFill': 'ff7f00'}]}]
+    errors = cb.validate_config(cfg)
+    assert len(errors) == 1 and '"nodataFill" must be a hex color' in errors[0]

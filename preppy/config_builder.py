@@ -10,14 +10,19 @@ validates the finished config against the same rules as
 import os
 import re
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import (Container, Dict, Iterable, List, Mapping, Optional,
+                    Sequence, Tuple)
 
 from natsort import natsorted
 
+from preppy.manifest import object_prefix
 from preppy.obj_helpers import _mtllibs, parse_material_textures
 from preppy.texture import parse_hex_color
 
-URL_SAFE = re.compile(r'^[A-Za-z0-9._-]+$')
+# Same as the schema's urlSafe pattern (tests/test_schema.py checks). Dot-only
+# names are refused: "." or ".." would make preppy write outside its output.
+URL_SAFE = re.compile(r'^(?!\.+$)[A-Za-z0-9._-]+$')
+ALLOWED_CHARS = 'letters, digits, ".", "_" and "-"'
 _UNSAFE_RUN = re.compile(r'[^A-Za-z0-9._-]+')
 _BOUNDARY = '_-. '
 
@@ -30,14 +35,11 @@ VARIANT_KEYS = {'suffix', 'label', 'obj', 'default', 'nodataFill', 'credit',
 def slugify(name: str, fallback: str = 'item') -> str:
     """Make ``name`` URL-safe by collapsing disallowed runs to ``-``."""
     slug = _UNSAFE_RUN.sub('-', name).strip('-')
-    return slug if slug.strip('.') else fallback
+    return slug if URL_SAFE.match(slug) else fallback
 
 
-def is_url_safe(value: str) -> bool:
-    """Allowed characters only, and not just dots (``.``/``..`` would make
-    preppy write outside its output folder)."""
-    return (isinstance(value, str) and bool(URL_SAFE.match(value))
-            and bool(value.strip('.')))
+def is_url_safe(value) -> bool:
+    return isinstance(value, str) and bool(URL_SAFE.match(value))
 
 
 def _is_obj(path: Path) -> bool:
@@ -91,31 +93,29 @@ def _strip_shared_prefix(stems: Sequence[str]) -> List[str]:
     return stripped if all(stripped) else list(stems)
 
 
-def same_name(a: str, b: str) -> bool:
-    """Whether two IDs would name the same file on a case-insensitive
-    filesystem (macOS, Windows), where ``ir`` and ``IR`` collide."""
-    return a.casefold() == b.casefold()
+def name_key(name: str) -> str:
+    """Key for comparing IDs. Case-insensitive, because ``ir`` and ``IR`` name
+    the same file on macOS and Windows."""
+    return name.casefold()
 
 
-def find_same_name(name: str, taken: Iterable[str]) -> Optional[str]:
-    """The entry of ``taken`` that ``name`` collides with, if any."""
-    return next((t for t in taken if same_name(name, t)), None)
-
-
-def unused_name(proposed: str, taken: Iterable[str]) -> str:
-    """``proposed``, or ``proposed-2``, ``-3``… if it collides with ``taken``."""
-    taken = list(taken)
+def unused_name(proposed: str, taken: Container[str]) -> str:
+    """``proposed``, or ``proposed-2``, ``-3``…, whichever ``name_key`` isn't
+    in ``taken``."""
     candidate, n = proposed, 1
-    while find_same_name(candidate, taken) is not None:
+    while name_key(candidate) in taken:
         n += 1
         candidate = f'{proposed}-{n}'
     return candidate
 
 
 def _dedupe(names: Sequence[str]) -> List[str]:
-    out: List[str] = []
+    taken: set = set()
+    out = []
     for name in names:
-        out.append(unused_name(name, out))
+        name = unused_name(name, taken)
+        taken.add(name_key(name))
+        out.append(name)
     return out
 
 
@@ -142,9 +142,11 @@ def group_objs(objs: Sequence[Path], group_by: str = 'folder',
             raw = name
         groups.setdefault(raw, (name, []))[1].append((path, suffix))
 
-    result = {}
+    result: Dict[str, List[Dict]] = {}
+    taken: set = set()
     for name, members in groups.values():
-        key = unused_name(slugify(name, 'object'), result)
+        key = unused_name(slugify(name, 'object'), taken)
+        taken.add(name_key(key))
         suffixes = [s for _, s in members]
         if group_by == 'folder':
             suffixes = _strip_shared_prefix(suffixes)
@@ -188,11 +190,10 @@ def _check_materials(obj: Path) -> List[str]:
     if missing:
         return [f'{obj.name}: material file not found: {m}' for m in missing]
 
-    textures = parse_material_textures(obj)
+    textures = parse_material_textures(obj, mtllibs=mtls)
     if not textures:
-        if len(mtls) == 1:
-            return [f'{obj.name}: its material file has no map_Kd texture']
-        return [f'{obj.name}: its material files have no map_Kd texture']
+        files = 'file has' if len(mtls) == 1 else 'files have'
+        return [f'{obj.name}: its material {files} no map_Kd texture']
     return [f'{obj.name}: texture not found: {t}'
             for t in textures.values() if not t.is_file()]
 
@@ -203,51 +204,65 @@ def normalize_hex(color: str) -> str:
     return f'#{r:02X}{g:02X}{b:02X}'
 
 
+def _first_use(seen: Dict[str, Tuple[int, str]], name: str,
+               index: int) -> Optional[Tuple[int, str]]:
+    """Record ``name`` as used by entry ``index``. If a same-named entry came
+    first, return its ``(index, name)`` instead."""
+    first = seen.setdefault(name_key(name), (index, name))
+    return first if first[0] != index else None
+
+
+def _check_fill(where: str, entry: Mapping) -> List[str]:
+    fill = entry.get('nodataFill')
+    if fill is None:
+        return []
+    try:
+        normalize_hex(fill)
+        return []
+    except (ValueError, AttributeError):
+        return [f'{where}: "nodataFill" must be a hex color such as #FF7F00, '
+                'or null']
+
+
 def validate_config(config) -> List[str]:
-    """Check a config against the schema's rules, plus the cross-entry rules the
-    schema can't express (unique object ids/prefixes, unique suffixes, at most
-    one default per object). Returns human-readable errors; empty means valid."""
+    """Check a config's keys, IDs and colors against the schema, plus the
+    cross-entry rules the schema can't express (unique object IDs and output
+    folders, unique suffixes, at most one default per object; names compare
+    ignoring case). Returns human-readable errors; empty means valid."""
     if not isinstance(config, list) or not config:
         return ['config must be a non-empty JSON array of objects']
 
     errors = []
-    prefixes: Dict[str, int] = {}
-    ids: Dict[str, int] = {}
-    for i, obj in enumerate(config):
-        where = f'object {i + 1}'
+    ids: Dict[str, Tuple[int, str]] = {}
+    prefixes: Dict[str, Tuple[int, str]] = {}
+    for i, obj in enumerate(config, 1):
+        where = f'object {i}'
         if not isinstance(obj, Mapping):
             errors.append(f'{where}: must be a JSON object')
             continue
-        where = f'object {i + 1} ({obj.get("id", "?")})'
+        where = f'object {i} ({obj.get("id", "?")})'
         errors += [f'{where}: unknown field "{k}"'
                    for k in obj if k not in OBJECT_KEYS]
         for key in ('id', 'prefix'):
             if key in obj and not is_url_safe(obj[key]):
-                errors.append(f'{where}: "{key}" must use only letters, '
-                              'digits, ".", "_" and "-", and not only dots')
+                errors.append(f'{where}: "{key}" must use only '
+                              f'{ALLOWED_CHARS}, and not only dots')
         if not obj.get('id'):
             errors.append(f'{where}: missing "id"')
-        elif is_url_safe(obj['id']):
-            clash = find_same_name(obj['id'], ids)
-            if clash is not None:
-                errors.append(f'{where}: "id" is already used by object '
-                              f'{ids[clash]}')
-            else:
-                ids[obj['id']] = i + 1
+        elif is_url_safe(obj['id']) and (first := _first_use(ids, obj['id'],
+                                                             i)):
+            errors.append(f'{where}: "id" is already used by object '
+                          f'{first[0]}')
         if not isinstance(obj.get('title'), str) or not obj['title']:
             errors.append(f'{where}: missing "title"')
+        errors += _check_fill(where, obj)
 
-        prefix = obj.get('prefix') or obj.get('id')
-        if isinstance(prefix, str):
-            clash = find_same_name(prefix, prefixes)
-            if clash is not None:
-                errors.append(f'{where}: output folder "{prefix}" is already '
-                              f'used by object {prefixes[clash]}'
-                              + ('' if clash == prefix else f' ("{clash}")')
-                              + '; give one of them a different "id" or '
-                              '"prefix"')
-            else:
-                prefixes[prefix] = i + 1
+        prefix = object_prefix(obj)
+        if is_url_safe(prefix) and (first := _first_use(prefixes, prefix, i)):
+            errors.append(f'{where}: output folder "{prefix}" is already used '
+                          f'by object {first[0]}'
+                          + ('' if first[1] == prefix else f' ("{first[1]}")')
+                          + '; give one of them a different "id" or "prefix"')
 
         variants = obj.get('variants')
         if not isinstance(variants, list) or not variants:
@@ -259,10 +274,10 @@ def validate_config(config) -> List[str]:
 
 def _validate_variants(where: str, variants: list) -> List[str]:
     errors = []
-    suffixes = set()
+    suffixes: Dict[str, Tuple[int, str]] = {}
     defaults = 0
-    for j, var in enumerate(variants):
-        vwhere = f'{where}, variant {j + 1}'
+    for j, var in enumerate(variants, 1):
+        vwhere = f'{where}, variant {j}'
         if not isinstance(var, Mapping):
             errors.append(f'{vwhere}: must be a JSON object')
             continue
@@ -271,17 +286,15 @@ def _validate_variants(where: str, variants: list) -> List[str]:
         suffix = var.get('suffix')
         if not is_url_safe(suffix):
             errors.append(f'{vwhere}: "suffix" is missing, uses characters '
-                          'other than letters, digits, ".", "_" and "-", or '
-                          'is only dots')
-        elif (clash := find_same_name(suffix, suffixes)) is not None:
+                          f'other than {ALLOWED_CHARS}, or is only dots')
+        elif first := _first_use(suffixes, suffix, j):
             errors.append(f'{vwhere}: suffix "{suffix}" is used twice'
-                          + ('' if clash == suffix else
-                             f' (as "{clash}"; output file names ignore case '
-                             'on macOS and Windows)'))
-        else:
-            suffixes.add(suffix)
+                          + ('' if first[1] == suffix else
+                             f' (as "{first[1]}"; output file names ignore '
+                             'case on macOS and Windows)'))
         if not isinstance(var.get('obj'), str) or not var['obj']:
             errors.append(f'{vwhere}: missing "obj" (the OBJ file path)')
+        errors += _check_fill(vwhere, var)
         defaults += var.get('default') is True
     if defaults > 1:
         errors.append(f'{where}: more than one variant is marked default')

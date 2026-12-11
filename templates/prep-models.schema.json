@@ -12,8 +12,8 @@
   "$defs": {
     "urlSafe": {
       "type": "string",
-      "description": "URL-safe identifier used in filenames/URIs; case preserved as authored.",
-      "pattern": "^[A-Za-z0-9._-]+$",
+      "description": "URL-safe identifier used in filenames/URIs; case preserved as authored. Not only dots (\".\"/\"..\" would escape the output folder).",
+      "pattern": "^(?!\\.+$)[A-Za-z0-9._-]+$",
       "minLength": 1
     },
 

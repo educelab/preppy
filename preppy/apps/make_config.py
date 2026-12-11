@@ -10,9 +10,10 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional
 
 from preppy import config_builder as cb
+from preppy import manifest
 
 CLEAR = '-'
 
@@ -29,9 +30,9 @@ examples:
 '''
 
 
-def _count(n: int, singular: str, plural: Optional[str] = None) -> str:
+def _count(n: int, singular: str) -> str:
     """``1 OBJ file`` / ``2 OBJ files``."""
-    return f'{n} {singular if n == 1 else plural or singular + "s"}'
+    return f'{n} {singular}{"" if n == 1 else "s"}'
 
 
 def _warn(message: str) -> None:
@@ -71,8 +72,6 @@ class Prompter:
             if not answer:
                 answer = default
             elif answer == CLEAR:
-                if not required:
-                    return None
                 answer = None
             if not answer:
                 if not required:
@@ -87,15 +86,17 @@ class Prompter:
                 print(f'{pad}{e}')
 
 
-def _url_safe(taken: Set[str], what: str,
+def _url_safe(taken: Dict[str, str], what: str,
               where: str) -> Callable[[str], str]:
+    """Converter accepting a URL-safe name whose ``name_key`` isn't a key of
+    ``taken`` (which maps each key to the name as entered)."""
     def convert(value: str) -> str:
-        if not value.strip('.'):
-            raise ValueError(f"{what} can't be only dots.")
         if not cb.is_url_safe(value):
-            raise ValueError(f'{what} can only use letters, digits, ".", "_" '
-                             f'and "-". Try "{cb.slugify(value)}".')
-        clash = cb.find_same_name(value, taken)
+            if not value.strip('.'):
+                raise ValueError(f"{what} can't be only dots.")
+            raise ValueError(f'{what} can only use {cb.ALLOWED_CHARS}. Try '
+                             f'"{cb.slugify(value)}".')
+        clash = taken.get(cb.name_key(value))
         if clash == value:
             raise ValueError(f'{what} "{value}" is already used {where}.')
         if clash is not None:
@@ -113,38 +114,40 @@ def _hex_color(value: str) -> str:
         raise ValueError('Enter a hex color such as #FF7F00.') from None
 
 
-def _choose_default(prompter: Prompter, variants: List[Dict]) -> int:
-    if len(variants) == 1:
+def _choose_default(prompter: Prompter, choices: List[str]) -> int:
+    """Index of the variant the viewer opens first; ``choices`` describe them."""
+    if len(choices) == 1:
         return 0
     if not prompter.assume_yes:
         print('\n  Variants:')
-        for n, var in enumerate(variants, 1):
-            print(f'    {n}) {var["suffix"]} ({var["file"]})')
+        for n, choice in enumerate(choices, 1):
+            print(f'    {n}) {choice}')
 
     def convert(value: str) -> str:
-        if not value.isdigit() or not 1 <= int(value) <= len(variants):
-            raise ValueError(f'Enter a number from 1 to {len(variants)}.')
+        if not value.isdigit() or not 1 <= int(value) <= len(choices):
+            raise ValueError(f'Enter a number from 1 to {len(choices)}.')
         return value
 
     return int(prompter.ask('Variant the viewer opens first', '1',
-                            note=f'1-{len(variants)}', required=True,
+                            note=f'1-{len(choices)}', required=True,
                             convert=convert)) - 1
 
 
 def prompt_object(prompter: Prompter, proposed_id: str, members: List[Dict], *,
-                  data_root: Path, taken_ids: Set[str],
+                  data_root: Path, taken_ids: Dict[str, str],
                   carried: Dict[str, Optional[str]]) -> Dict:
     """Ask for one object's fields and its variants; returns the config entry.
 
-    ``carried`` holds credit/date/nodataFill answers, offered as the defaults
-    for the next object and updated in place.
+    ``taken_ids`` maps each used ID's ``name_key`` to the ID; this object's is
+    added. ``carried`` holds credit/date/nodataFill (plus units), offered as
+    the defaults for the next object and updated in place.
     """
     ask = prompter.ask
     object_id = ask('Object ID', proposed_id,
                     note='output folder and file names', required=True,
                     convert=_url_safe(taken_ids, 'Object ID',
                                       'by another object'))
-    taken_ids.add(object_id)
+    taken_ids[cb.name_key(object_id)] = object_id
     title = ask('Title', object_id, note='shown in the viewer', required=True)
     fields = {
         'inventory': ask('Inventory number', note='shown under the title'),
@@ -157,11 +160,9 @@ def prompt_object(prompter: Prompter, proposed_id: str, members: List[Dict], *,
              _hex_color)):
         carried[key] = ask(label, carried.get(key), note=note,
                            convert=convert)
-        fields[key] = carried[key]
-    fields['units'] = carried.get('units')
 
-    variants = []
-    suffixes: Set[str] = set()
+    variants, choices = [], []
+    suffixes: Dict[str, str] = {}
     for n, member in enumerate(members, 1):
         name = member['path'].name
         if not prompter.assume_yes:
@@ -171,16 +172,15 @@ def prompt_object(prompter: Prompter, proposed_id: str, members: List[Dict], *,
                      convert=_url_safe(suffixes, 'Variant ID',
                                        'in this object'),
                      indent=4)
-        suffixes.add(suffix)
+        suffixes[cb.name_key(suffix)] = suffix
         label = ask('Variant name', note='shown in the viewer', indent=4)
-        variants.append({'suffix': suffix, 'label': label, 'file': name,
-                         'obj': cb.config_obj_path(member['path'], data_root)})
+        variants.append(cb.build_variant(
+            suffix, cb.config_obj_path(member['path'], data_root),
+            label=label))
+        choices.append(f'{suffix} ({name})')
 
-    default = _choose_default(prompter, variants)
-    built = [cb.build_variant(v['suffix'], v['obj'], label=v['label'],
-                              default=i == default)
-             for i, v in enumerate(variants)]
-    return cb.build_object(object_id, title, built, **fields)
+    variants[_choose_default(prompter, choices)]['default'] = True
+    return cb.build_object(object_id, title, variants, **fields, **carried)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -304,12 +304,11 @@ def run(args: argparse.Namespace, prompter: Prompter) -> List[Dict]:
         _warn('\n'.join(f'  {p}' for p in problems))
     outside = [o for o in objs if not o.is_relative_to(data_root)]
     if outside:
-        if len(outside) == 1:
-            _warn(f'Note: 1 OBJ file is outside {data_root}, so its full '
-                  'path is written to the config.')
-        else:
-            _warn(f'Note: {len(outside)} OBJ files are outside {data_root}, '
-                  'so their full paths are written to the config.')
+        one = len(outside) == 1
+        _warn(f'Note: {_count(len(outside), "OBJ file")} '
+              f'{"is" if one else "are"} outside {data_root}, so '
+              f'{"its full path is" if one else "their full paths are"} '
+              'written to the config.')
 
     groups = cb.group_objs(objs, args.group_by, args.separator)
     print(f'Found {_count(len(objs), "OBJ file")} in '
@@ -321,8 +320,8 @@ def run(args: argparse.Namespace, prompter: Prompter) -> List[Dict]:
                'nodataFill': (cb.normalize_hex(args.nodata_fill)
                               if args.nodata_fill else None)}
     # Existing objects' output folders (prefix, else id) are taken too.
-    taken_ids = {o['id'] for o in config}
-    taken_ids |= {o['prefix'] for o in config if o.get('prefix')}
+    taken_ids = {cb.name_key(name): name for o in config
+                 for name in (o['id'], manifest.object_prefix(o))}
     for n, (proposed_id, members) in enumerate(groups.items(), 1):
         if not prompter.assume_yes:
             print(f'\nObject {n} of {len(groups)}: '
@@ -350,17 +349,16 @@ def main():
     try:
         config = run(args, Prompter(assume_yes=args.yes))
     except (KeyboardInterrupt, EOFError):
-        print('\nCancelled. Nothing was written.', file=sys.stderr)
+        _warn('\nCancelled. Nothing was written.')
         return 1
 
     output = Path(args.output)
-    text = json.dumps(config, indent=2, ensure_ascii=False) + '\n'
     try:
-        output.write_text(text, encoding='utf-8')
+        manifest.write_json(config, output)
     except OSError as e:
-        print(f"error: can't write {output} ({e.strerror}). The config is "
-              'printed below so your answers aren\'t lost:', file=sys.stderr)
-        print(text, end='')
+        _warn(f"error: can't write {output} ({e.strerror}). The config is "
+              "printed below so your answers aren't lost:")
+        print(json.dumps(config, indent=2, ensure_ascii=False))
         return 1
     root = f' --data-root {args.data_root}' if args.data_root else ''
     gap = '' if args.yes else '\n'

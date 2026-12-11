@@ -63,3 +63,17 @@ def test_accepts_optional_shapes(validator):
          'date': '2026-01-01'},
     ]
     assert not list(validator.iter_errors(cfg))
+
+
+def test_config_builder_matches_schema():
+    # preppy-config validates without jsonschema; keep its copy of the rules
+    # in step with the schema.
+    from preppy import config_builder as cb
+    defs = json.loads(SCHEMA.read_text())['$defs']
+    assert cb.OBJECT_KEYS == set(defs['object']['properties'])
+    assert cb.VARIANT_KEYS == set(defs['variant']['properties'])
+    assert cb.URL_SAFE.pattern == defs['urlSafe']['pattern']
+
+
+def test_rejects_dot_only_ids(validator):
+    assert list(validator.iter_errors(_obj(id='..')))
