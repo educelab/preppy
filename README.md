@@ -101,7 +101,7 @@ them for the first object too, pass `--credit`, `--date` and `--nodata-fill`.
 `--units` sets the units for every object without asking; preppy assumes `cm`
 when it's left out.
 
-Some fields aren't asked for: `prefix`, `titles`, and each variant's own
+Some fields aren't asked for: `prefix`, `titles`, `group`, `shortTitle`, and each variant's own
 `credit`, `date`, `method` and `description`. Add them to the file by hand if you
 need them; see the [schema](templates/prep-models.schema.json).
 
@@ -158,7 +158,7 @@ Output layout (per-object directory named by `prefix`, defaults to `id`):
 
 ```
 out/
-  index.json                          # optional host archive listing
+  index.json                          # catalog tree for host sites
   <prefix>/
     manifest.json                     # the scene the viewer loads
     <prefix>_<suffix>.<hash>.glb      # one self-contained glb per variant
@@ -195,22 +195,51 @@ texture`) automatically.
 
 Run `preppy -h` for the complete list.
 
+### The catalog index
+
+`index.json` lists a run's objects as the tree a host site builds its sidebar
+from. Groups hold objects, and can hold other groups:
+
+```json
+[
+  {"title": "P.Herc. 118", "subitems": [
+    {"title": "Cr. 1", "object": "PHerc0118Cr01",
+     "manifest": "PHerc0118Cr01/manifest.json",
+     "thumb": "PHerc0118Cr01/PHerc0118Cr01_thumb.jpg"}
+  ]},
+  {"title": "Avocado", "object": "avocado", "manifest": "avocado/manifest.json"}
+]
+```
+
+An object's `group` in the config names the group it's listed under: one title,
+or a list of titles for nested groups (`["Collection", "P.Herc. 118"]`). Objects
+with the same group title are listed together, and objects without a group sit
+at the top level. In the tree an object is listed by its `shortTitle` (its name
+within the group, such as `Cr. 1`), or by its `title` when that isn't set. Its
+`manifest.json` always keeps the full `title`.
+
+Groups appear in the order of their first object in the config, and objects keep
+their config order. `preppy-merge-items` sorts the merged catalog.
+
 ### Merging catalogs
 
 Objects built in separate runs (or on separate machines) combine into one
 servable catalog with `preppy-merge-items`. Each per-object subdirectory is
-copied into the output directory and the `index.json` listings are merged:
+copied into the output directory and the `index.json` catalogs are merged:
 
 ```shell
 preppy-merge-items run1/ run2/ run3/ -o catalog/
 ```
 
-Object `id` is the merge key, and relative `manifest`/`thumb` URIs are preserved
-by keeping each object's subdirectory name. Duplicate ids across sources are an
-error — pass `--overwrite` to let the last source win, which is how a rebuilt
-object replaces its older assets in place. The whole merge is validated before
-anything is copied, and `--no-sort` keeps source order instead of sorting by
-title (`--sort-key` also takes `id`, `sort` or `inventory`).
+The object id is the merge key, and groups with the same title merge into one.
+Relative `manifest`/`thumb` URIs are preserved by keeping each object's
+subdirectory name. Duplicate ids across sources are an error — pass
+`--overwrite` to let the last source win, which is how a rebuilt object replaces
+its older assets in place. The whole merge is validated before anything is
+copied. Every level of the merged catalog is sorted by title in natural order
+("P.Herc. 2" before "P.Herc. 10"); `--no-sort` keeps source order instead. An
+`index.json` from an earlier preppy release, a flat `{"objects": [...]}` list,
+is read as ungrouped objects.
 
 To add a few objects to a catalog that already exists, `--update` merges them in
 place instead of rebuilding the whole thing — only the named sources' object
@@ -221,7 +250,7 @@ preppy-merge-items rebuilt/ new/ --update catalog/
 ```
 
 An object already in the catalog is replaced without `--overwrite` (that is what
-an update is); duplicate ids *among the sources* are still an error. The catalog
+an update is), and moves if its group changed; duplicate ids *among the sources* are still an error. The catalog
 is rewritten in place, so `-o` is unused.
 
 `--index-only` merges the listings and copies no assets, for a catalog whose
@@ -233,8 +262,8 @@ preppy-merge-items new/ --update ./catalog-index/index.json --index-only
 ```
 
 Passing `.json` files instead of directories runs the deprecated `items.json`
-document-list merge (`--merge-duplicates`); `--update` and `--index-only` do not
-apply to it.
+document-list merge (`--merge-duplicates`, `--sort-key`); `--update` and
+`--index-only` do not apply to it.
 
 ### Hosting / caching
 

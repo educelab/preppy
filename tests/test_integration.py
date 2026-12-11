@@ -101,8 +101,8 @@ def test_pipeline_emits_manifest_and_assets(sample):
 
     # index.json lists the object with a thumbnail.
     index = json.loads((out_dir / 'index.json').read_text())
-    assert [o['id'] for o in index['objects']] == ['MVS']
-    assert index['objects'][0]['thumb'] == 'MVS/MVS_thumb.jpg'
+    assert [o['object'] for o in index] == ['MVS']
+    assert index[0]['thumb'] == 'MVS/MVS_thumb.jpg'
     assert (out_dir / 'MVS' / 'MVS_thumb.jpg').is_file()
 
     # per-object manifest shape.

@@ -119,6 +119,19 @@ def test_validate_config_catches_cross_entry_errors():
     assert 'at least one variant' in errors
 
 
+def test_validate_config_checks_catalog_group_fields():
+    var = {'suffix': 'rgb', 'obj': 'a.obj'}
+    good = [{'id': 'A', 'title': 'T', 'group': 'G', 'shortTitle': 'S',
+             'variants': [var]},
+            {'id': 'B', 'title': 'T', 'group': ['G', 'H'], 'variants': [var]}]
+    assert cb.validate_config(good) == []
+    bad = [{'id': 'A', 'title': 'T', 'group': ['G', ''], 'shortTitle': '',
+            'variants': [var]}]
+    errors = '\n'.join(cb.validate_config(bad))
+    assert '"group" must be a title or a list of titles' in errors
+    assert '"shortTitle" must be non-empty text' in errors
+
+
 def test_run_with_yes_builds_valid_config(tmp_path):
     _mesh(tmp_path / 'frag01' / 'frag01_rgb.obj')
     _mesh(tmp_path / 'frag01' / 'frag01_ir.obj')

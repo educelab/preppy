@@ -110,13 +110,14 @@ Then emit the per-object manifest (flat `variants[]`) + append to optional
 
 ### A4. Manifest output
 The per-object manifest is the widget's input. `index.json` is an **optional**
-flat listing for host pages only.
+catalog tree for host pages only (groups from each object's `group`, leaves
+titled by `shortTitle`; it began as a flat `{objects: [...]}` listing).
 ```jsonc
 // index.json (optional — host archive UI only)
-{ "objects": [
-    { "id":"PHerc1061Cr05", "title":"P.Herc. 1061, Cr. 5",
+[ { "title":"P.Herc. 1061", "subitems":[
+    { "title":"Cr. 5", "object":"PHerc1061Cr05",
       "manifest":"PHerc1061Cr05/manifest.json",
-      "thumb":"PHerc1061Cr05/PHerc1061Cr05_thumb.jpg" } ] }
+      "thumb":"PHerc1061Cr05/PHerc1061Cr05_thumb.jpg" } ] } ]
 
 // PHerc1061Cr05.json  (the scene the widget loads)  — see ADR-0002 (amended)
 { "id":"PHerc1061Cr05", "title":"…", "inventory":"…", "description":"…",

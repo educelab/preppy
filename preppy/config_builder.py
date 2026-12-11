@@ -15,7 +15,7 @@ from typing import (Container, Dict, Iterable, List, Mapping, Optional,
 
 from natsort import natsorted
 
-from preppy.manifest import object_prefix
+from preppy.manifest import group_path, object_prefix
 from preppy.obj_helpers import _mtllibs, parse_material_textures
 from preppy.texture import parse_hex_color
 
@@ -26,8 +26,9 @@ ALLOWED_CHARS = 'letters, digits, ".", "_" and "-"'
 _UNSAFE_RUN = re.compile(r'[^A-Za-z0-9._-]+')
 _BOUNDARY = '_-. '
 
-OBJECT_KEYS = {'id', 'prefix', 'title', 'titles', 'inventory', 'description',
-               'credit', 'date', 'units', 'nodataFill', 'variants'}
+OBJECT_KEYS = {'id', 'prefix', 'title', 'titles', 'inventory', 'group',
+               'shortTitle', 'description', 'credit', 'date', 'units',
+               'nodataFill', 'variants'}
 VARIANT_KEYS = {'suffix', 'label', 'obj', 'default', 'nodataFill', 'credit',
                 'date', 'method', 'description'}
 
@@ -255,6 +256,14 @@ def validate_config(config) -> List[str]:
                           f'{first[0]}')
         if not isinstance(obj.get('title'), str) or not obj['title']:
             errors.append(f'{where}: missing "title"')
+        try:
+            group_path(obj)
+        except ValueError:
+            errors.append(f'{where}: "group" must be a title or a list of '
+                          f'titles')
+        if 'shortTitle' in obj and (not isinstance(obj['shortTitle'], str)
+                                    or not obj['shortTitle']):
+            errors.append(f'{where}: "shortTitle" must be non-empty text')
         errors += _check_fill(where, obj)
 
         prefix = object_prefix(obj)

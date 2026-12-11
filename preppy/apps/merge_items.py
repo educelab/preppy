@@ -4,7 +4,8 @@ Two input shapes, auto-detected:
 
 * **output directories** (or their ``index.json``) — each per-object
   subdirectory is copied into the output directory and the ``index.json``
-  ``objects[]`` lists are merged into one. Object ``id`` is the merge key.
+  catalog trees are merged into one. The object id is the merge key; groups
+  with the same title merge.
   ``--update`` merges into an existing catalog in place (only the named
   sources move); ``--index-only`` merges the listings and copies nothing.
 * **legacy ``items.json`` files** — the deprecated Voyager document list, merged
@@ -101,11 +102,13 @@ def index_root(path):
 
 
 def load_index(path):
-    """Load an output directory's listing; return ``(root_dir, objects)``.
+    """Load an output directory's catalog; return ``(root_dir, placed)``.
 
     ``path`` is either the directory holding ``index.json`` or the file itself;
-    ``root_dir`` is the directory the entries' ``manifest``/``thumb`` URIs are
-    relative to.
+    ``root_dir`` is the directory the leaves' ``manifest``/``thumb`` URIs are
+    relative to. ``placed`` lists each object leaf with its group path. The
+    flat ``{"objects": [...]}`` index of earlier preppy releases is read as
+    ungrouped objects.
     """
     root = index_root(path)
     index = root / INDEX_NAME
@@ -114,28 +117,36 @@ def load_index(path):
 
     with index.open(encoding='utf8') as f:
         data = json.load(f)
-    objects = data.get('objects') if isinstance(data, dict) else None
-    if not isinstance(objects, list):
-        raise ValueError(f"'{index}' is not an index.json (no 'objects' list)")
-    return index.parent, objects
+    if isinstance(data, dict) and isinstance(data.get('objects'), list):
+        data = [manifest.index_entry(o.get('id'), o.get('title') or o.get('id'),
+                                     o.get('manifest'), thumb=o.get('thumb'))
+                for o in data['objects']]
+    if not isinstance(data, list):
+        raise ValueError(f"'{index}' is not an index.json (not a catalog "
+                         f"tree)")
+    try:
+        return index.parent, list(manifest.index_leaves(data))
+    except ValueError as e:
+        raise ValueError(f"'{index}': {e}") from None
 
 
 def object_subdir(entry):
-    """The per-object subdirectory an index entry lives in."""
+    """The per-object subdirectory a catalog leaf lives in."""
     parts = PurePosixPath(entry['manifest']).parts
     if len(parts) < 2:
         raise ValueError(
-            f"object '{entry.get('id')}' manifest '{entry['manifest']}' is not "
-            f'in a per-object subdirectory; nothing to merge')
+            f"object '{entry.get('object')}' manifest '{entry['manifest']}' "
+            f'is not in a per-object subdirectory; nothing to merge')
     return parts[0]
 
 
 def plan_merge(sources, *, overwrite=False, base=None):
-    """Resolve sources to a list of ``(src_dir, subdir_name, entry)`` to copy.
+    """Resolve sources to a list of ``(src_dir, subdir_name, path, leaf)``.
 
-    Duplicate object ``id``s across sources are an error unless ``overwrite``,
-    in which case the last source wins. Two different objects claiming the same
-    subdirectory is always an error — one would clobber the other's assets.
+    Each leaf keeps its group path. Duplicate object ids across sources are an
+    error unless ``overwrite``, in which case the last source wins. Two
+    different objects claiming the same subdirectory is always an error — one
+    would clobber the other's assets.
 
     ``base`` is an existing catalog seeding the merge (an incremental update):
     its objects are planned with a ``src_dir`` of ``None`` — already in place,
@@ -149,12 +160,10 @@ def plan_merge(sources, *, overwrite=False, base=None):
     stages = [(base, True)] if base is not None else []
     stages += [(source, False) for source in sources]
     for source, is_base in stages:
-        root, objects = load_index(source)
-        for entry in objects:
-            oid = entry.get('id')
-            if not oid:
-                raise ValueError(f"'{root}' has an index entry without an 'id'")
-            subdir = object_subdir(entry)
+        root, placed = load_index(source)
+        for path, leaf in placed:
+            oid = leaf['object']
+            subdir = object_subdir(leaf)
 
             owner = claimed.get(subdir)
             if owner is not None and owner != oid:
@@ -167,7 +176,8 @@ def plan_merge(sources, *, overwrite=False, base=None):
                     f'to let the last source win')
 
             claimed[subdir] = oid
-            planned[oid] = (None if is_base else root / subdir, subdir, entry)
+            src = None if is_base else root / subdir
+            planned[oid] = (src, subdir, path, leaf)
             if is_base:
                 replaceable.add(oid)
             else:
@@ -182,13 +192,15 @@ def copy_object_dir(src, dst):
     shutil.copytree(src, dst)
 
 
-def merge_output_dirs(sources, out_dir, *, overwrite=False, sort_key=None,
+def merge_output_dirs(sources, out_dir, *, overwrite=False, sort=False,
                       base=None, index_only=False):
-    """Merge output directories into ``out_dir``; return the merged entries.
+    """Merge output directories into ``out_dir``; return the merged tree.
 
     Copies every object's subdirectory, then writes the combined
-    ``index.json``. The plan is resolved up front, so a collision fails before
-    anything is copied.
+    ``index.json``. Groups with the same title at the same level merge; with
+    ``sort`` every level is natural-sorted by title, otherwise objects keep
+    their source order. The plan is resolved up front, so a collision fails
+    before anything is copied.
 
     ``base`` (normally ``out_dir`` itself) makes this an incremental update:
     only the sources' objects are copied and the rest of the catalog is left
@@ -199,33 +211,30 @@ def merge_output_dirs(sources, out_dir, *, overwrite=False, sort_key=None,
     planned = plan_merge(sources, overwrite=overwrite, base=base)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    entries = []
-    for src, subdir, entry in planned:
+    for src, subdir, _, _ in planned:
         if src is not None and not index_only:
             if not src.is_dir():
                 raise FileNotFoundError(f"missing object directory '{src}'")
             copy_object_dir(src, out_dir / subdir)
-        entries.append(entry)
 
-    if sort_key is not None:
-        entries = natsorted(
-            entries, key=lambda e: str(e.get(sort_key) or e.get('id') or ''))
-
-    manifest.write_json(manifest.build_index(entries), out_dir / INDEX_NAME)
-    return entries
+    tree = manifest.build_index((path, leaf) for _, _, path, leaf in planned)
+    if sort:
+        tree = manifest.sort_index(tree)
+    manifest.write_json(tree, out_dir / INDEX_NAME)
+    return tree
 
 
 def merge_indexes(args):
     """``main`` handler for the output-directory merge."""
     base = args.update
     out_dir = index_root(base) if base else Path(args.output_file or 'merged')
-    sort_key = args.sort_key if args.sort else None
-    entries = merge_output_dirs(args.items, out_dir, overwrite=args.overwrite,
-                                sort_key=sort_key, base=base,
-                                index_only=args.index_only)
+    tree = merge_output_dirs(args.items, out_dir, overwrite=args.overwrite,
+                             sort=args.sort, base=base,
+                             index_only=args.index_only)
+    count = sum(1 for _ in manifest.index_leaves(tree))
     target = out_dir / INDEX_NAME if args.index_only else out_dir
     print(f'{"Updated" if base else "Merged"} {len(args.items)} source(s): '
-          f'{len(entries)} object(s) -> \'{target}\'')
+          f'{count} object(s) -> \'{target}\'')
 
 
 def merge_legacy_items(args):
@@ -246,7 +255,7 @@ def merge_legacy_items(args):
     # Sort the list
     sort_key = None
     if args.sort:
-        sort_key = args.sort_key
+        sort_key = args.sort_key or 'title'
         print(f'Sorting by \'{sort_key}\'')
         data = natsorted(data, key=itemgetter(*[sort_key]))
 
@@ -280,11 +289,12 @@ def main():
                              '(default \'merged.json\')')
     parser.add_argument('--sort', default=True,
                         action=argparse.BooleanOptionalAction,
-                        help='If enabled, sort the merged entries')
-    parser.add_argument('--sort-key', default='title', type=str,
-                        choices=['title', 'id', 'sort', 'inventory',
-                                 'document'],
-                        help='Key to use when sorting the merged entries')
+                        help='Sort the merged entries; a directory merge '
+                             'natural-sorts every catalog level by title')
+    parser.add_argument('--sort-key', default=None, type=str,
+                        choices=['title', 'document'],
+                        help='items.json merge: key to sort the merged '
+                             'entries by (default: title)')
     parser.add_argument('--overwrite', default=False, action='store_true',
                         help='Directory merge: let the last source win when '
                              'two sources provide the same object id')
@@ -309,6 +319,9 @@ def main():
     dir_flags = [flag for flag, given in dir_only if given]
     index_inputs = [is_index_input(i) for i in args.items]
     if all(index_inputs):
+        if args.sort_key:
+            parser.error('--sort-key only applies to an items.json merge; a '
+                         'directory merge sorts by title')
         try:
             merge_indexes(args)
         except (ValueError, OSError) as e:

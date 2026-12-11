@@ -86,15 +86,64 @@ def test_build_manifest_requires_id_and_variants():
         manifest.build_manifest({'id': 'O'}, [])
 
 
-def test_index_entry_and_build_index():
+def test_index_entry():
     e = manifest.index_entry('OBJ', 'Title', 'OBJ/manifest.json',
                              thumb='OBJ/OBJ_thumb.jpg')
-    assert e == {'id': 'OBJ', 'title': 'Title',
+    assert e == {'title': 'Title', 'object': 'OBJ',
                  'manifest': 'OBJ/manifest.json', 'thumb': 'OBJ/OBJ_thumb.jpg'}
-    no_thumb = manifest.index_entry('OBJ', 'Title', 'OBJ/manifest.json')
-    assert 'thumb' not in no_thumb
-    idx = manifest.build_index([e])
-    assert idx == {'objects': [e]}
+    assert 'thumb' not in manifest.index_entry('OBJ', 'T', 'OBJ/manifest.json')
+
+
+def test_group_path():
+    assert manifest.group_path({'id': 'O'}) == ()
+    assert manifest.group_path({'group': 'P.Herc. 118'}) == ('P.Herc. 118',)
+    assert manifest.group_path({'group': ['A', 'B']}) == ('A', 'B')
+    for bad in ('', [], ['A', ''], [1], 5):
+        with pytest.raises(ValueError, match='invalid group'):
+            manifest.group_path({'id': 'O', 'group': bad})
+
+
+def leaf(oid, title=None):
+    return manifest.index_entry(oid, title or oid, f'{oid}/manifest.json')
+
+
+def test_build_index_groups_in_first_appearance_order():
+    tree = manifest.build_index([
+        (('P.Herc. 118',), leaf('C2', 'Cr. 2')),
+        ((), leaf('Loose')),
+        (('P.Herc. 118',), leaf('C1', 'Cr. 1')),
+        (('Coll', 'Sub'), leaf('N')),
+    ])
+    assert tree == [
+        {'title': 'P.Herc. 118', 'subitems': [leaf('C2', 'Cr. 2'),
+                                             leaf('C1', 'Cr. 1')]},
+        leaf('Loose'),
+        {'title': 'Coll', 'subitems': [
+            {'title': 'Sub', 'subitems': [leaf('N')]}]},
+    ]
+    # index_leaves walks it back to the same (path, leaf) pairs.
+    assert [(p, l['object']) for p, l in manifest.index_leaves(tree)] == [
+        (('P.Herc. 118',), 'C2'), (('P.Herc. 118',), 'C1'), ((), 'Loose'),
+        (('Coll', 'Sub'), 'N')]
+
+
+def test_index_leaves_rejects_malformed_nodes():
+    with pytest.raises(ValueError, match='needs an "object"'):
+        list(manifest.index_leaves([{'title': 'X'}]))
+    with pytest.raises(ValueError, match='group without a title'):
+        list(manifest.index_leaves([{'subitems': []}]))
+
+
+def test_sort_index_natural_order_at_every_level():
+    tree = manifest.build_index([
+        (('P.Herc. 10',), leaf('A10', 'Cr. 10')),
+        (('P.Herc. 10',), leaf('A2', 'Cr. 2')),
+        (('P.Herc. 2',), leaf('B1', 'Cr. 1')),
+    ])
+    sorted_tree = manifest.sort_index(tree)
+    assert [n['title'] for n in sorted_tree] == ['P.Herc. 2', 'P.Herc. 10']
+    assert [l['title'] for l in sorted_tree[1]['subitems']] == ['Cr. 2',
+                                                                'Cr. 10']
 
 
 def test_write_json_roundtrip(tmp_path):

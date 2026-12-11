@@ -4,6 +4,8 @@
     "title": "Example Object 1",
     "titles": { "en": "Example Object 1" },
     "inventory": "INV-001",
+    "group": "Example Collection",
+    "shortTitle": "Object 1",
     "description": "A short description of the object.",
     "credit": "(c) University of Kentucky. All rights reserved.",
     "date": "2026-01-01",

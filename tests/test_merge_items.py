@@ -8,21 +8,34 @@ import json
 
 import pytest
 
+from preppy import manifest
 from preppy.apps import merge_items
 
 
-def make_output_dir(root, object_id, title=None, subdir=None):
+def make_output_dir(root, object_id, title=None, subdir=None, group=()):
     """Build a minimal preppy output directory with one object."""
     subdir = subdir or object_id
     obj_dir = root / subdir
     obj_dir.mkdir(parents=True)
     (obj_dir / 'manifest.json').write_text(json.dumps({'id': object_id}))
     (obj_dir / f'{subdir}_rgb.abc12345.glb').write_bytes(b'glb')
-    entry = {'id': object_id, 'title': title or object_id,
-             'manifest': f'{subdir}/manifest.json',
-             'thumb': f'{subdir}/{subdir}_thumb.jpg'}
-    (root / 'index.json').write_text(json.dumps({'objects': [entry]}))
+    leaf = manifest.index_entry(object_id, title or object_id,
+                                f'{subdir}/manifest.json',
+                                thumb=f'{subdir}/{subdir}_thumb.jpg')
+    tree = manifest.build_index([(tuple(group), leaf)])
+    (root / 'index.json').write_text(json.dumps(tree))
     return root
+
+
+def ids(tree):
+    """A catalog tree's object ids, in order."""
+    return [leaf['object'] for _, leaf in manifest.index_leaves(tree)]
+
+
+def titles(tree):
+    """A catalog tree's object leaves as group-qualified titles, in order."""
+    return [', '.join(path + (leaf['title'],))
+            for path, leaf in manifest.index_leaves(tree)]
 
 
 def test_is_index_input(tmp_path):
@@ -34,12 +47,22 @@ def test_is_index_input(tmp_path):
 
 
 def test_load_index_accepts_dir_or_file(tmp_path):
-    make_output_dir(tmp_path / 'a', 'OBJ')
-    root, objects = merge_items.load_index(tmp_path / 'a')
+    make_output_dir(tmp_path / 'a', 'OBJ', group=['G'])
+    root, placed = merge_items.load_index(tmp_path / 'a')
     assert root == tmp_path / 'a'
-    assert objects[0]['id'] == 'OBJ'
+    assert placed[0][0] == ('G',) and placed[0][1]['object'] == 'OBJ'
     # The index.json itself resolves to the same root.
     assert merge_items.load_index(tmp_path / 'a' / 'index.json')[0] == root
+
+
+def test_load_index_reads_the_old_flat_format(tmp_path):
+    (tmp_path / 'index.json').write_text(json.dumps({'objects': [
+        {'id': 'OBJ', 'title': 'Old', 'manifest': 'OBJ/manifest.json',
+         'thumb': 'OBJ/OBJ_thumb.jpg'}]}))
+    _, placed = merge_items.load_index(tmp_path)
+    assert placed == [((), {'title': 'Old', 'object': 'OBJ',
+                            'manifest': 'OBJ/manifest.json',
+                            'thumb': 'OBJ/OBJ_thumb.jpg'})]
 
 
 def test_load_index_rejects_missing_and_malformed(tmp_path):
@@ -49,15 +72,19 @@ def test_load_index_rejects_missing_and_malformed(tmp_path):
 
     bad = tmp_path / 'bad'
     bad.mkdir()
-    (bad / 'index.json').write_text(json.dumps([{'id': 'OBJ'}]))  # a list
+    (bad / 'index.json').write_text(json.dumps({'id': 'OBJ'}))
     with pytest.raises(ValueError, match='not an index.json'):
+        merge_items.load_index(bad)
+    (bad / 'index.json').write_text(json.dumps([{'title': 'OBJ'}]))
+    with pytest.raises(ValueError, match='needs an "object"'):
         merge_items.load_index(bad)
 
 
 def test_object_subdir_requires_a_subdirectory():
     assert merge_items.object_subdir({'manifest': 'OBJ/manifest.json'}) == 'OBJ'
     with pytest.raises(ValueError, match='per-object subdirectory'):
-        merge_items.object_subdir({'id': 'OBJ', 'manifest': 'manifest.json'})
+        merge_items.object_subdir({'object': 'OBJ',
+                                   'manifest': 'manifest.json'})
 
 
 def test_merge_output_dirs_copies_assets_and_merges_index(tmp_path):
@@ -65,23 +92,37 @@ def test_merge_output_dirs_copies_assets_and_merges_index(tmp_path):
     b = make_output_dir(tmp_path / 'b', 'PHerc2Cr1', 'P.Herc. 2')
     out = tmp_path / 'merged'
 
-    entries = merge_items.merge_output_dirs([a, b], out, sort_key='title')
+    tree = merge_items.merge_output_dirs([a, b], out, sort=True)
 
     # Natural sort: 2 before 10.
-    assert [e['id'] for e in entries] == ['PHerc2Cr1', 'PHerc10Cr1']
-    index = json.loads((out / 'index.json').read_text())
-    assert [o['id'] for o in index['objects']] == ['PHerc2Cr1', 'PHerc10Cr1']
+    assert ids(tree) == ['PHerc2Cr1', 'PHerc10Cr1']
+    assert json.loads((out / 'index.json').read_text()) == tree
     # Assets came along, and the relative uris still resolve.
-    for entry in entries:
-        assert (out / entry['manifest']).is_file()
-        assert list((out / entry['id']).glob('*.glb'))
+    for _, leaf in manifest.index_leaves(tree):
+        assert (out / leaf['manifest']).is_file()
+        assert list((out / leaf['object']).glob('*.glb'))
 
 
 def test_merge_output_dirs_unsorted_keeps_source_order(tmp_path):
     a = make_output_dir(tmp_path / 'a', 'B')
     b = make_output_dir(tmp_path / 'b', 'A')
-    entries = merge_items.merge_output_dirs([a, b], tmp_path / 'out')
-    assert [e['id'] for e in entries] == ['B', 'A']
+    tree = merge_items.merge_output_dirs([a, b], tmp_path / 'out')
+    assert ids(tree) == ['B', 'A']
+
+
+def test_merge_output_dirs_merges_groups_by_title(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'H118C2', 'Cr. 2', group=['P.Herc. 118'])
+    b = make_output_dir(tmp_path / 'b', 'H10C1', 'Cr. 1', group=['P.Herc. 10'])
+    c = make_output_dir(tmp_path / 'c', 'H118C1', 'Cr. 1', group=['P.Herc. 118'])
+    d = make_output_dir(tmp_path / 'd', 'Loose')
+
+    tree = merge_items.merge_output_dirs([a, b, c, d], tmp_path / 'out',
+                                         sort=True)
+
+    assert [n['title'] for n in tree] == ['Loose', 'P.Herc. 10',
+                                          'P.Herc. 118']
+    assert titles(tree) == ['Loose', 'P.Herc. 10, Cr. 1',
+                            'P.Herc. 118, Cr. 1', 'P.Herc. 118, Cr. 2']
 
 
 def test_merge_output_dirs_refuses_duplicate_ids(tmp_path):
@@ -99,9 +140,9 @@ def test_merge_output_dirs_overwrite_takes_last_source(tmp_path):
     (b / 'OBJ' / 'OBJ_rgb.abc12345.glb').write_bytes(b'newer')
     out = tmp_path / 'merged'
 
-    entries = merge_items.merge_output_dirs([a, b], out, overwrite=True)
+    tree = merge_items.merge_output_dirs([a, b], out, overwrite=True)
 
-    assert len(entries) == 1 and entries[0]['title'] == 'New'
+    assert titles(tree) == ['New']
     assert (out / 'OBJ' / 'OBJ_rgb.abc12345.glb').read_bytes() == b'newer'
 
 
@@ -144,26 +185,34 @@ def test_update_replaces_only_the_named_object(tmp_path):
     new = make_output_dir(tmp_path / 'new', 'STALE', 'Rebuilt')
     (new / 'STALE' / 'STALE_rgb.abc12345.glb').write_bytes(b'newer')
 
-    entries = merge_items.merge_output_dirs([new], catalog, base=catalog)
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog)
 
     # The base object keeps its entry, its position, and its assets.
-    assert [e['id'] for e in entries] == ['KEEP', 'STALE']
+    assert ids(tree) == ['KEEP', 'STALE']
     assert (catalog / 'KEEP' / 'untouched.txt').is_file()
     # The redeclared object was replaced without --overwrite.
-    assert entries[1]['title'] == 'Rebuilt'
+    assert titles(tree) == ['KEEP', 'Rebuilt']
     assert (catalog / 'STALE' / 'STALE_rgb.abc12345.glb').read_bytes() == \
         b'newer'
-    index = json.loads((catalog / 'index.json').read_text())
-    assert [o['id'] for o in index['objects']] == ['KEEP', 'STALE']
+    assert json.loads((catalog / 'index.json').read_text()) == tree
+
+
+def test_update_moves_a_regrouped_object(tmp_path):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    new = make_output_dir(tmp_path / 'new', 'B', group=['G'])
+
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog)
+
+    assert titles(tree) == ['A', 'G, B']
 
 
 def test_update_appends_new_objects(tmp_path):
     catalog = make_catalog(tmp_path, ['A'])
     new = make_output_dir(tmp_path / 'new', 'B')
 
-    entries = merge_items.merge_output_dirs([new], catalog, base=catalog)
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog)
 
-    assert [e['id'] for e in entries] == ['A', 'B']
+    assert ids(tree) == ['A', 'B']
     assert (catalog / 'B' / 'manifest.json').is_file()
 
 
@@ -188,25 +237,23 @@ def test_index_only_merges_listings_without_assets(tmp_path):
     remote = tmp_path / 'remote'
     remote.mkdir()
     (remote / 'index.json').write_text(json.dumps(
-        {'objects': [{'id': 'A', 'title': 'A',
-                      'manifest': 'A/manifest.json'}]}))
+        [{'title': 'A', 'object': 'A', 'manifest': 'A/manifest.json'}]))
     new = make_output_dir(tmp_path / 'new', 'B')
 
-    entries = merge_items.merge_output_dirs([new], remote, base=remote,
-                                            index_only=True)
+    tree = merge_items.merge_output_dirs([new], remote, base=remote,
+                                         index_only=True)
 
-    assert [e['id'] for e in entries] == ['A', 'B']
+    assert ids(tree) == ['A', 'B']
     assert not (remote / 'B').exists()
-    index = json.loads((remote / 'index.json').read_text())
-    assert [o['id'] for o in index['objects']] == ['A', 'B']
+    assert json.loads((remote / 'index.json').read_text()) == tree
 
 
 def test_index_only_accepts_an_index_file_as_the_source(tmp_path):
     a = make_output_dir(tmp_path / 'a', 'A')
     out = tmp_path / 'listing'
-    entries = merge_items.merge_output_dirs([a / 'index.json'], out,
-                                            index_only=True)
-    assert [e['id'] for e in entries] == ['A']
+    tree = merge_items.merge_output_dirs([a / 'index.json'], out,
+                                         index_only=True)
+    assert ids(tree) == ['A']
     assert not (out / 'A').exists()
 
 

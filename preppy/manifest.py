@@ -9,8 +9,10 @@ deep-linking) and a display ``label``. Exactly one variant is flagged
 ``default``. Variants may carry per-variant provenance overrides (``credit``,
 ``date``, ``method``, ``description``).
 
-An optional flat ``index.json`` lists objects for a host archive UI; the widget
-does not require it.
+An optional ``index.json`` lists objects for a host archive UI as a catalog
+tree: groups (``{title, subitems}``) holding object leaves (``{title, object,
+manifest, thumb}``), the shape the host sites build their sidebars from. The
+widget does not require it.
 
 Builders are pure dict factories (no I/O) so they unit-test without the
 toolchain; :func:`write_json` is the only side-effecting helper.
@@ -18,9 +20,14 @@ toolchain; :func:`write_json` is the only side-effecting helper.
 
 import json
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Sequence, Union
+from typing import (Dict, Iterable, Iterator, List, Mapping, Optional,
+                    Sequence, Tuple, Union)
+
+from natsort import natsorted
 
 PathLike = Union[str, Path]
+#: An object's catalog groups, outermost first.
+GroupPath = Tuple[str, ...]
 
 #: Default measurement units for a scene (spike: geometry is in cm).
 DEFAULT_UNITS = 'cm'
@@ -112,16 +119,78 @@ def build_manifest(object_cfg: Mapping,
 
 def index_entry(object_id: str, title: str, manifest_uri: str, *,
                 thumb: Optional[str] = None) -> Dict:
-    """Build one ``index.json`` ``objects[]`` entry (host archive UI only)."""
-    entry: Dict = {'id': object_id, 'title': title, 'manifest': manifest_uri}
+    """Build one object leaf of the ``index.json`` catalog tree.
+
+    ``title`` is the object's name within its group (``shortTitle``, else its
+    full title); a host shows the group titles and this joined as one label.
+    """
+    entry: Dict = {'title': title, 'object': object_id,
+                   'manifest': manifest_uri}
     if thumb is not None:
         entry['thumb'] = thumb
     return entry
 
 
-def build_index(objects: Sequence[Mapping]) -> Dict:
-    """Wrap ``index_entry`` results into the optional top-level ``index.json``."""
-    return {'objects': list(objects)}
+def group_path(object_cfg: Mapping) -> GroupPath:
+    """An object's catalog groups, outermost first; ``()`` when ungrouped.
+
+    ``group`` is one group title or a list of them for nested groups.
+    """
+    group = object_cfg.get('group')
+    if group is None:
+        return ()
+    path = (group,) if isinstance(group, str) else group
+    if (not isinstance(path, (list, tuple)) or not path
+            or not all(isinstance(t, str) and t for t in path)):
+        raise ValueError(f"object {object_cfg.get('id')!r} has an invalid "
+                         f"group {group!r}: use a title or a list of titles")
+    return tuple(path)
+
+
+def build_index(placed: Iterable[Tuple[GroupPath, Mapping]]) -> List[Dict]:
+    """Build the ``index.json`` catalog tree from ``(group path, leaf)`` pairs.
+
+    Groups are ``{title, subitems}`` and appear where their first object does;
+    objects keep their given order within each group.
+    """
+    tree: List[Dict] = []
+    groups: Dict[GroupPath, Dict] = {}
+    for path, leaf in placed:
+        nodes = tree
+        for depth in range(len(path)):
+            key = path[:depth + 1]
+            if key not in groups:
+                groups[key] = {'title': path[depth], 'subitems': []}
+                nodes.append(groups[key])
+            nodes = groups[key]['subitems']
+        nodes.append(dict(leaf))
+    return tree
+
+
+def index_leaves(tree: Sequence[Mapping],
+                 path: GroupPath = ()) -> Iterator[Tuple[GroupPath, Dict]]:
+    """Walk a catalog tree, yielding each object leaf with its group path."""
+    for node in tree:
+        if not isinstance(node, Mapping):
+            raise ValueError(f'catalog entry {node!r} is not an object')
+        if 'subitems' in node:
+            title = node.get('title')
+            if not isinstance(title, str) or not title:
+                raise ValueError('catalog group without a title')
+            yield from index_leaves(node['subitems'], path + (title,))
+        elif not node.get('object') or not node.get('manifest'):
+            raise ValueError(f'catalog entry {dict(node)!r} needs an '
+                             f'"object" and a "manifest"')
+        else:
+            yield path, dict(node)
+
+
+def sort_index(tree: Sequence[Mapping]) -> List[Dict]:
+    """Natural-sort a catalog tree by title at every level ("P.Herc. 2" before
+    "P.Herc. 10"), objects with the same title by id."""
+    nodes = [dict(n, subitems=sort_index(n['subitems'])) if 'subitems' in n
+             else dict(n) for n in tree]
+    return natsorted(nodes, key=lambda n: (n['title'], n.get('object', '')))
 
 
 def object_prefix(object_cfg: Mapping) -> Optional[str]:
