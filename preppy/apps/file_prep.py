@@ -224,7 +224,7 @@ def process_object(object_cfg: Mapping, *, data_root: Path, out_dir: Path,
     """Process one object: emit its variant glbs + ``manifest.json``; return an
     ``index.json`` entry for it."""
     object_id = object_cfg['id']
-    prefix = object_cfg.get('prefix', object_id)
+    prefix = manifest.object_prefix(object_cfg)
     variants = object_cfg.get('variants') or []
     if not variants:
         raise ValueError(f'object {object_id!r} declares no variants')
@@ -415,7 +415,7 @@ def main():
 
     config_path = Path(args.input)
     log.info('Loading input config...')
-    with config_path.open() as f:
+    with config_path.open(encoding='utf-8') as f:
         config = json.load(f)
     if not isinstance(config, list):
         raise SystemExit('Input config must be a JSON array of objects.')

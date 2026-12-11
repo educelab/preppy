@@ -124,6 +124,11 @@ def build_index(objects: Sequence[Mapping]) -> Dict:
     return {'objects': list(objects)}
 
 
+def object_prefix(object_cfg: Mapping) -> Optional[str]:
+    """An object's output folder and file-name prefix: ``prefix``, else ``id``."""
+    return object_cfg.get('prefix') or object_cfg.get('id')
+
+
 def write_json(data: Mapping, path: PathLike, *, indent: int = 2) -> Path:
     """Write ``data`` as UTF-8 JSON to ``path`` (creating parents); return it."""
     path = Path(path)

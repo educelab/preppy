@@ -30,6 +30,7 @@ npm install --prefix preppy/node        # KTX2 embed helper deps (once)
 
 preppy -i config.json -o out/           # batch: variants → self-contained glbs + manifest.json + index.json
 preppy-check-tools                       # report external toolchain status
+preppy-config meshes/ -o config.json     # interactively build an input config from OBJs
 preppy-obj2glb -i mesh.obj -o mesh.glb  # LEGACY single OBJ → Draco GLB (deprecated)
 preppy-merge-items a.json b.json -o merged.json   # LEGACY items.json merge (deprecated)
 ```
@@ -48,6 +49,7 @@ Console entrypoints in `preppy/apps/` are thin argparse CLIs over the library mo
 - **`cache.py`** — content hash over **inputs + config + tool versions** (never the output glb — basis encoding is non-deterministic), `hashed_name()`, and `prune()`.
 - **`manifest.py`** (replaced `voyager.py`) — pure builders for the per-object `manifest.json` (flat `variants[] {id,label,uri,default}` + object metadata, `units:"cm"`, per-variant overrides) and the optional `index.json`.
 - **`apps/file_prep.py`** — the orchestrator. Per object, per **variant** (no grouping): resolve texture(s) → normalize + encode each → gltfpack → optional Hausdorff gate → embed all by name → one self-contained glb → manifest entry. Emits `manifest.json` per object + a top-level `index.json`. The default-variant thumbnail is a rendered model preview (`preview.render_preview`, `_render_thumbnail` helper) that falls back to a texture crop (`--thumbnail-mode texture`, or automatically when the render toolchain is unavailable).
+- **`config_builder.py` + `apps/make_config.py`** (`preppy-config`) — builds an input config from a list of OBJs/folders: groups them into objects (`--group-by folder` = one object per parent dir, `name` = split stem at last `--separator`), proposes URL-safe ids/suffixes, checks each OBJ→mtllib→map_Kd chain, then prompts (`Prompter`, scriptable via `input_fn`; `--yes` accepts proposals). `validate_config()` mirrors the schema plus cross-entry rules it can't express (ids/prefixes and suffixes unique ignoring case — output names collide on macOS/Windows — and ≤1 default) without needing `jsonschema`; `tests/test_schema.py` keeps its key sets and `URL_SAFE` in step with the schema.
 - **`convert.py` + `apps/obj_to_glb.py`** — the deprecated legacy OBJ→Draco-GLB path (kept until removed).
 
 ### Input config format

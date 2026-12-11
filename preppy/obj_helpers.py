@@ -16,7 +16,7 @@ def _mtllibs(obj_path: Path):
         yield obj_path.parent / ref.decode().strip()
 
 
-def parse_material_textures(obj_path) -> Dict[str, Path]:
+def parse_material_textures(obj_path, mtllibs=None) -> Dict[str, Path]:
     """Map each material's ``newmtl`` name to its resolved ``map_Kd`` image path.
 
     Scans every ``mtllib`` the OBJ references (line-by-line, tracking the current
@@ -24,11 +24,12 @@ def parse_material_textures(obj_path) -> Dict[str, Path]:
     will emit — the only safe embed key, since gltfpack orders materials by MTL
     declaration, not numeric name (Phase 0 F1). Materials with no ``map_Kd``
     (e.g. an untextured default) are omitted. Paths resolve relative to the MTL
-    file's directory (textures normally sit beside the OBJ).
+    file's directory (textures normally sit beside the OBJ). Pass ``mtllibs``
+    (from ``_mtllibs``) to skip rescanning a large OBJ.
     """
     obj_path = Path(obj_path)
     materials: Dict[str, Path] = {}
-    for mtl_path in _mtllibs(obj_path):
+    for mtl_path in (_mtllibs(obj_path) if mtllibs is None else mtllibs):
         current = None
         with mtl_path.open() as mtl_file:
             for line in mtl_file:
