@@ -26,9 +26,9 @@ ALLOWED_CHARS = 'letters, digits, ".", "_" and "-"'
 _UNSAFE_RUN = re.compile(r'[^A-Za-z0-9._-]+')
 _BOUNDARY = '_-. '
 
-OBJECT_KEYS = {'id', 'prefix', 'title', 'titles', 'inventory', 'group',
-               'shortTitle', 'description', 'credit', 'date', 'units',
-               'nodataFill', 'variants'}
+OBJECT_KEYS = {'id', 'prefix', 'title', 'titles', 'subtitle', 'inventory',
+               'group', 'shortTitle', 'description', 'credit', 'date',
+               'units', 'nodataFill', 'variants'}
 VARIANT_KEYS = {'suffix', 'label', 'obj', 'default', 'nodataFill', 'credit',
                 'date', 'method', 'description'}
 
@@ -326,8 +326,8 @@ def build_object(object_id: str, title: str, variants: List[Dict],
                  **fields) -> Dict:
     """An object entry; ``fields`` holds optional metadata (empty ones dropped)."""
     obj = {'id': object_id, 'title': title}
-    for key in ('inventory', 'description', 'credit', 'date', 'units',
-                'nodataFill'):
+    for key in ('subtitle', 'inventory', 'description', 'credit', 'date',
+                'units', 'nodataFill'):
         if fields.get(key):
             obj[key] = fields[key]
     obj['variants'] = variants

@@ -52,6 +52,10 @@
           "additionalProperties": { "type": "string" },
           "minProperties": 1
         },
+        "subtitle": {
+          "description": "Line shown under the title in the viewer. Viewers fall back to inventory when it's absent.",
+          "type": "string"
+        },
         "inventory": {
           "description": "Inventory / shelf number.",
           "type": "string"

@@ -2,8 +2,8 @@
 Voyager ``items.json`` + ``*.svx.json`` pair (ADR-0002, amended).
 
 The ``<dri-viewer>`` widget consumes **one manifest per object** (one scene):
-object-level metadata (``title``, ``inventory``, ``description``, ``credit``,
-``date``, ``units``) plus a flat ``variants[]``, each a self-contained glb
+object-level metadata (``title``, ``subtitle``, ``inventory``,
+``description``, ``credit``, ``date``, ``units``) plus a flat ``variants[]``, each a self-contained glb
 referenced by ``uri`` with a stable ``id`` (the variant ``suffix``, used for
 deep-linking) and a display ``label``. Exactly one variant is flagged
 ``default``. Variants may carry per-variant provenance overrides (``credit``,
@@ -34,8 +34,8 @@ DEFAULT_UNITS = 'cm'
 
 #: Object-level metadata copied verbatim into the manifest, in manifest order.
 #: ``id`` and ``units`` are handled explicitly; ``variants`` is appended last.
-OBJECT_META_FIELDS = ('title', 'titles', 'inventory', 'description',
-                      'credit', 'date')
+OBJECT_META_FIELDS = ('title', 'titles', 'subtitle', 'inventory',
+                      'description', 'credit', 'date')
 
 #: Optional per-variant provenance overrides copied into a variant entry.
 VARIANT_OVERRIDE_FIELDS = ('credit', 'date', 'method', 'description')

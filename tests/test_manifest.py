@@ -47,14 +47,17 @@ def test_variant_entry_requires_suffix():
 
 
 def test_build_manifest_shape_and_field_pruning():
-    obj = {'id': 'OBJ', 'title': 'T', 'inventory': 'INV',
-           'description': None, 'units': 'mm'}
+    obj = {'id': 'OBJ', 'title': 'T', 'subtitle': 'Sub', 'inventory': 'INV',
+           'description': None, 'units': 'mm', 'group': 'G',
+           'shortTitle': 'S'}
     entries = [manifest.variant_entry({'suffix': 'rgb'}, 'OBJ_rgb.glb',
                                       default=True)]
     m = manifest.build_manifest(obj, entries)
     assert m['id'] == 'OBJ'
     assert m['title'] == 'T' and m['inventory'] == 'INV'
+    assert m['subtitle'] == 'Sub'
     assert 'description' not in m          # None pruned
+    assert 'group' not in m and 'shortTitle' not in m  # index.json only
     assert m['units'] == 'mm'              # honored over default
     assert m['variants'] == entries
     # id first, variants last.

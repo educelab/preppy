@@ -3,6 +3,7 @@
     "id": "ExampleObject01",
     "title": "Example Object 1",
     "titles": { "en": "Example Object 1" },
+    "subtitle": "Example Collection",
     "inventory": "INV-001",
     "group": "Example Collection",
     "shortTitle": "Object 1",
