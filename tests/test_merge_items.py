@@ -85,7 +85,8 @@ def test_object_subdir_requires_a_subdirectory():
     # The merge copies into and deletes this folder: it must stay inside.
     for outside in ('../OBJ/manifest.json', '/abs/OBJ/manifest.json',
                     'OBJ/../../x/manifest.json',
-                    'https://host/OBJ/manifest.json'):
+                    'https://host/OBJ/manifest.json',
+                    '..\\..\\x/manifest.json', 'C:foo/manifest.json'):
         with pytest.raises(ValueError, match='per-object subdirectory'):
             merge_items.object_subdir({'object': 'O', 'manifest': outside})
     with pytest.raises(ValueError, match='per-object subdirectory'):
@@ -356,3 +357,43 @@ def test_cli_remove_errors(tmp_path, monkeypatch, capsys):
         with pytest.raises(SystemExit):
             _cli(monkeypatch, *argv)
         assert message in capsys.readouterr().err
+
+
+# Regression tests for the PR #4 code review findings.
+
+def test_merge_into_one_of_its_sources_keeps_its_objects(tmp_path):
+    a = make_output_dir(tmp_path / 'run1', 'A')
+    b = make_output_dir(tmp_path / 'run2', 'B')
+    tree = merge_items.merge_output_dirs([a, b], a)
+    assert ids(tree) == ['A', 'B']
+    assert (a / 'A' / 'manifest.json').is_file()
+    assert (a / 'B' / 'manifest.json').is_file()
+
+
+def test_update_frees_the_folder_of_an_object_that_moved(tmp_path):
+    catalog = make_output_dir(tmp_path / 'catalog', 'A', subdir='X')
+    moved = make_output_dir(tmp_path / 'moved', 'A', subdir='Y')
+    tree = merge_items.merge_output_dirs([moved], catalog, base=catalog)
+    assert [l['manifest'] for _, l in manifest.index_leaves(tree)] == [
+        'Y/manifest.json']
+    assert not (catalog / 'X').exists()
+
+    # The freed folder can be claimed by another object.
+    other = make_output_dir(tmp_path / 'other', 'C', subdir='X')
+    tree = merge_items.merge_output_dirs([other], catalog, base=catalog)
+    assert ids(tree) == ['A', 'C'] and (catalog / 'X').is_dir()
+
+
+def test_failed_copy_leaves_the_old_assets(tmp_path, monkeypatch):
+    catalog = make_catalog(tmp_path, ['A'])
+    new = make_output_dir(tmp_path / 'new', 'A', 'Rebuilt')
+
+    def full_disk(src, dst):
+        (dst / 'partial').mkdir(parents=True)
+        raise OSError('No space left on device')
+
+    monkeypatch.setattr(merge_items.shutil, 'copytree', full_disk)
+    with pytest.raises(OSError, match='No space'):
+        merge_items.merge_output_dirs([new], catalog, base=catalog)
+    assert (catalog / 'A' / 'manifest.json').is_file()
+    assert sorted(p.name for p in catalog.iterdir()) == ['A', 'index.json']

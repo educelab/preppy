@@ -245,20 +245,24 @@ def _ask_names(prompter: Prompter, current: Mapping, *, title: str,
 
     The group proposed is the object's own, else the last one entered.
     """
-    proposed = cb.format_group(current.get('group')) or carried.get('group')
-    text = prompter.ask('Catalog group', proposed,
+    own = cb.format_group(current.get('group'))
+    text = prompter.ask('Catalog group', own or carried.get('group'),
                         note=f'lists objects together on the website; '
                              f'"A {cb.GROUP_SEP} B" nests',
                         convert=_group_text, suggestions=known_groups)
-    carried['group'] = text
+    # Keeping an object's own group isn't entering one to carry forward.
+    if not own or text != own:
+        carried['group'] = text
     group = cb.parse_group(text)
     if not group:
         return {'group': None, 'shortTitle': None}
     if text not in known_groups:
         known_groups.append(text)
-    short = prompter.ask('Name in group',
-                         current.get('shortTitle')
-                         or cb.propose_short_title(title, group),
+    # An object already in this group without a shortTitle is listed by title.
+    short_default = current.get('shortTitle') or (
+        title if own and text == own
+        else cb.propose_short_title(title, group))
+    short = prompter.ask('Name in group', short_default,
                          note='listed under the group', required=True)
     return {'group': group, 'shortTitle': None if short == title else short}
 

@@ -562,3 +562,23 @@ def test_edit_keeping_the_id_prints_no_note(tmp_path, capsys):
     make_config.run(_args([], tmp_path, yes=False, edit=True),
                     _scripted(['1', '1', '']))
     assert 'Note:' not in capsys.readouterr().out
+
+
+# Regression tests for the PR #4 code review findings.
+
+def test_edit_yes_catalog_group_is_not_replaced_by_a_kept_group(tmp_path):
+    var = {'suffix': 'rgb', 'obj': 'a.obj'}
+    _existing(tmp_path, [
+        {'id': 'A', 'title': 'A', 'group': 'X', 'variants': [var]},
+        {'id': 'B', 'title': 'B', 'variants': [var]}])
+    config = make_config.run(
+        _args([], tmp_path, edit=True, catalog_group='P.Herc. 118'), _yes())
+    assert [o['group'] for o in config] == ['X', 'P.Herc. 118']
+
+
+def test_edit_keeps_the_listing_name_of_a_grouped_object(tmp_path):
+    obj = {'id': 'A', 'title': 'X, Cr. 1', 'group': 'X',
+           'variants': [{'suffix': 'rgb', 'obj': 'a.obj'}]}
+    _existing(tmp_path, [obj])
+    config = make_config.run(_args([], tmp_path, edit=True), _yes())
+    assert 'shortTitle' not in config[0]

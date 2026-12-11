@@ -140,7 +140,7 @@ def object_subdir(entry):
     manifest_uri = entry['manifest']
     parts = PurePosixPath(manifest_uri).parts
     if (len(parts) < 2 or '://' in manifest_uri or parts[0] in ('/', '.', '..')
-            or '..' in parts):
+            or '..' in parts or '\\' in parts[0] or ':' in parts[0]):
         raise ValueError(
             f"object '{entry.get('object')}' manifest '{manifest_uri}' is "
             f'not in a per-object subdirectory of the catalog; nothing to '
@@ -196,6 +196,12 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=()):
                     f"duplicate object '{oid}' in '{root}'; pass --overwrite "
                     f'to let the last source win')
 
+            # A replaced object that moved folders frees its old one.
+            prev = planned.get(oid)
+            if prev is not None and prev[1] != subdir:
+                claimed.pop(prev[1], None)
+                if prev[0] is None:
+                    vacated.append(prev[1])
             claimed[subdir] = oid
             src = None if is_base else root / subdir
             planned[oid] = (src, subdir, path, leaf)
@@ -214,9 +220,18 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=()):
 
 def copy_object_dir(src, dst):
     """Copy an object's asset directory, replacing any existing one."""
+    # Copy beside it first, so a failed copy leaves the old assets in place.
+    tmp = dst.with_name(dst.name + '.merge-tmp')
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    try:
+        shutil.copytree(src, tmp)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     if dst.exists():
         shutil.rmtree(dst)
-    shutil.copytree(src, dst)
+    tmp.rename(dst)
 
 
 def merge_output_dirs(sources, out_dir, *, overwrite=False, sort=False,
@@ -247,8 +262,10 @@ def merge_output_dirs(sources, out_dir, *, overwrite=False, sort=False,
             if src is not None and not src.is_dir():
                 raise FileNotFoundError(f"missing object directory '{src}'")
         for src, subdir, _, _ in planned:
-            if src is not None:
-                copy_object_dir(src, out_dir / subdir)
+            # A source that is the output itself is already in place.
+            dst = out_dir / subdir
+            if src is not None and src.resolve() != dst.resolve():
+                copy_object_dir(src, dst)
         for subdir in removed_dirs:
             shutil.rmtree(out_dir / subdir, ignore_errors=True)
 
