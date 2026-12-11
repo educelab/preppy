@@ -116,6 +116,8 @@ Before asking anything, `preppy-config`:
 - stops if an input doesn't exist or isn't an OBJ file;
 - warns about any OBJ whose material (`.mtl`) or texture file is missing, since
   preppy will fail on it until it's fixed;
+- stops if the config file can't be written there, so you don't lose your
+  answers;
 - stops if the config file already exists. Use `--append` to add objects to it,
   or `--force` to replace it.
 

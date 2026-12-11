@@ -222,3 +222,84 @@ def test_prompt_rejects_case_only_variant_id(tmp_path, capsys):
                              _scripted(answers))
     assert [v['suffix'] for v in config[0]['variants']] == ['ir', 'rgb']
     assert 'only in capitalization' in capsys.readouterr().out
+
+
+# Regression tests for PR #7 review findings.
+
+def test_validate_survives_missing_suffix_before_a_valid_one():
+    cfg = [{'id': 'A', 'title': 'T', 'variants': [
+        {'obj': 'a.obj'}, {'suffix': 'ir', 'obj': 'b.obj'}]}]
+    assert any('"suffix" is missing' in e for e in cb.validate_config(cfg))
+
+
+def test_validate_rejects_duplicate_object_ids():
+    var = [{'suffix': 's', 'obj': 'a.obj'}]
+    cfg = [{'id': 'A', 'prefix': 'p1', 'title': 'T', 'variants': var},
+           {'id': 'a', 'prefix': 'p2', 'title': 'T', 'variants': var}]
+    assert any('"id" is already used by object 1' in e
+               for e in cb.validate_config(cfg))
+
+
+def test_append_steps_around_existing_prefix(tmp_path):
+    _mesh(tmp_path / 'frag01' / 'm.obj')
+    existing = [{'id': 'A1', 'prefix': 'frag01', 'title': 'A',
+                 'variants': [{'suffix': 's', 'obj': 'x.obj'}]}]
+    (tmp_path / 'config.json').write_text(json.dumps(existing))
+    config = make_config.run(_args([tmp_path / 'frag01'], tmp_path,
+                                   append=True),
+                             make_config.Prompter(assume_yes=True))
+    assert [o['id'] for o in config] == ['A1', 'frag01-2']
+
+
+def test_group_by_folder_keeps_same_named_folders_apart(tmp_path):
+    objs = [tmp_path / 'fragA' / 'textured' / 'mesh.obj',
+            tmp_path / 'fragB' / 'textured' / 'mesh.obj',
+            tmp_path / 'frag 01' / 'a.obj', tmp_path / 'frag-01' / 'b.obj']
+    groups = cb.group_objs(objs, 'folder')
+    assert list(groups) == ['textured', 'textured-2', 'frag-01', 'frag-01-2']
+    assert all(len(m) == 1 for m in groups.values())
+
+
+def test_config_round_trips_non_ascii_as_utf8(tmp_path, monkeypatch):
+    _mesh(tmp_path / 'a' / 'm.obj')
+    out = tmp_path / 'config.json'
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['preppy-config', 'a', '-o', str(out),
+                                     '--yes', '--credit', 'Ἀθῆναι'])
+    assert make_config.main() == 0
+    assert json.loads(out.read_bytes().decode('utf-8'))[0]['credit'] == 'Ἀθῆναι'
+
+
+def test_run_stops_before_prompting_when_output_folder_missing(tmp_path):
+    _mesh(tmp_path / 'a' / 'm.obj')
+    args = _args([tmp_path / 'a'], tmp_path, yes=False,
+                 output=str(tmp_path / 'nope' / 'config.json'))
+    prompter = make_config.Prompter(input_fn=lambda _p: pytest.fail('asked'))
+    with pytest.raises(SystemExit, match="doesn't exist"):
+        make_config.run(args, prompter)
+
+
+def test_expand_inputs_skips_hidden_files_and_obj_folders(tmp_path):
+    real = _mesh(tmp_path / 'd' / 'frag.obj')
+    (tmp_path / 'd' / '._frag.obj').write_bytes(b'\x00\x05')
+    _mesh(tmp_path / 'd' / '.cache' / 'x.obj')
+    (tmp_path / 'd' / 'weird.obj').mkdir()
+    assert cb.expand_inputs([tmp_path / 'd']) == [real.resolve()]
+
+
+def test_check_obj_reports_undecodable_mtllib(tmp_path):
+    obj = tmp_path / 'm.obj'
+    obj.write_bytes(b'mtllib Fragment_\xe9.mtl\n')
+    assert "can't read" in cb.check_obj(obj)[0]
+
+
+def test_clear_at_required_prompt_reasks_and_dot_ids_rejected(capsys):
+    answers = iter(['-', '..', 'ok'])
+    prompter = make_config.Prompter(input_fn=lambda _p: next(answers))
+    value = prompter.ask('Object ID', None, required=True,
+                         convert=make_config._url_safe(set(), 'Object ID', ''))
+    assert value == 'ok'
+    out = capsys.readouterr().out
+    assert 'Object ID is required.' in out
+    assert "can't be only dots" in out
+    assert not cb.is_url_safe('..') and cb.slugify('..') == 'item'

@@ -415,7 +415,7 @@ def main():
 
     config_path = Path(args.input)
     log.info('Loading input config...')
-    with config_path.open() as f:
+    with config_path.open(encoding='utf-8') as f:
         config = json.load(f)
     if not isinstance(config, list):
         raise SystemExit('Input config must be a JSON array of objects.')

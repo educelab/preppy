@@ -7,6 +7,7 @@ answer. ``--yes`` accepts all the proposals without asking.
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set
@@ -69,8 +70,10 @@ class Prompter:
             answer = self.input_fn(prompt).strip()
             if not answer:
                 answer = default
-            elif answer == CLEAR and not required:
-                return None
+            elif answer == CLEAR:
+                if not required:
+                    return None
+                answer = None
             if not answer:
                 if not required:
                     return None
@@ -87,6 +90,8 @@ class Prompter:
 def _url_safe(taken: Set[str], what: str,
               where: str) -> Callable[[str], str]:
     def convert(value: str) -> str:
+        if not value.strip('.'):
+            raise ValueError(f"{what} can't be only dots.")
         if not cb.is_url_safe(value):
             raise ValueError(f'{what} can only use letters, digits, ".", "_" '
                              f'and "-". Try "{cb.slugify(value)}".')
@@ -245,9 +250,10 @@ def _load_existing(path: Path, append: bool, force: bool) -> List[Dict]:
         raise SystemExit(f'error: {path} already exists. Use --append to add '
                          'to it or --force to replace it.')
     try:
-        config = json.loads(path.read_text())
-    except json.JSONDecodeError as e:
-        raise SystemExit(f"error: can't read {path}: not valid JSON ({e})")
+        config = json.loads(path.read_text(encoding='utf-8'))
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise SystemExit(f"error: can't read {path}: not valid UTF-8 JSON "
+                         f'({e})')
     errors = cb.validate_config(config)
     if errors:
         raise SystemExit(f"error: can't append to {path} until these problems "
@@ -255,11 +261,24 @@ def _load_existing(path: Path, append: bool, force: bool) -> List[Dict]:
     return config
 
 
-def _source(members: List[Dict], group_by: str, proposed_id: str) -> str:
+def _check_writable(output: Path) -> None:
+    """Stop before any prompt if the config can't be saved where asked."""
+    folder = output.parent
+    if not folder.is_dir():
+        raise SystemExit(f"error: can't write {output}: folder {folder} "
+                         "doesn't exist")
+    target = output if output.exists() else folder
+    if not os.access(target, os.W_OK):
+        raise SystemExit(f"error: can't write {output}: permission denied")
+
+
+def _source(members: List[Dict], group_by: str, proposed_id: str,
+            data_root: Path) -> str:
     """Where an object's files came from, for its header line."""
     files = _count(len(members), 'OBJ file')
     if group_by == 'folder':
-        return f'{members[0]["path"].parent.name}/ ({files})'
+        folder = cb.config_obj_path(members[0]['path'].parent, data_root)
+        return f'{folder}/ ({files})'
     return f'{proposed_id} ({files})'
 
 
@@ -267,6 +286,7 @@ def run(args: argparse.Namespace, prompter: Prompter) -> List[Dict]:
     """Build and return the full config (existing objects first)."""
     data_root = Path(args.data_root or '.').resolve()
     output = Path(args.output)
+    _check_writable(output)
     config = _load_existing(output, args.append, args.force)
 
     try:
@@ -300,11 +320,13 @@ def run(args: argparse.Namespace, prompter: Prompter) -> List[Dict]:
     carried = {'credit': args.credit, 'date': args.date, 'units': args.units,
                'nodataFill': (cb.normalize_hex(args.nodata_fill)
                               if args.nodata_fill else None)}
+    # Existing objects' output folders (prefix, else id) are taken too.
     taken_ids = {o['id'] for o in config}
+    taken_ids |= {o['prefix'] for o in config if o.get('prefix')}
     for n, (proposed_id, members) in enumerate(groups.items(), 1):
         if not prompter.assume_yes:
             print(f'\nObject {n} of {len(groups)}: '
-                  f'{_source(members, args.group_by, proposed_id)}')
+                  f'{_source(members, args.group_by, proposed_id, data_root)}')
         config.append(prompt_object(
             prompter, cb.unused_name(proposed_id, taken_ids), members,
             data_root=data_root, taken_ids=taken_ids, carried=carried))
@@ -332,7 +354,14 @@ def main():
         return 1
 
     output = Path(args.output)
-    output.write_text(json.dumps(config, indent=2, ensure_ascii=False) + '\n')
+    text = json.dumps(config, indent=2, ensure_ascii=False) + '\n'
+    try:
+        output.write_text(text, encoding='utf-8')
+    except OSError as e:
+        print(f"error: can't write {output} ({e.strerror}). The config is "
+              'printed below so your answers aren\'t lost:', file=sys.stderr)
+        print(text, end='')
+        return 1
     root = f' --data-root {args.data_root}' if args.data_root else ''
     gap = '' if args.yes else '\n'
     print(f'{gap}Wrote {output} ({_count(len(config), "object")}). To build '

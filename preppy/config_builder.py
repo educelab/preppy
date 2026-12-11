@@ -30,11 +30,14 @@ VARIANT_KEYS = {'suffix', 'label', 'obj', 'default', 'nodataFill', 'credit',
 def slugify(name: str, fallback: str = 'item') -> str:
     """Make ``name`` URL-safe by collapsing disallowed runs to ``-``."""
     slug = _UNSAFE_RUN.sub('-', name).strip('-')
-    return slug or fallback
+    return slug if slug.strip('.') else fallback
 
 
 def is_url_safe(value: str) -> bool:
-    return isinstance(value, str) and bool(URL_SAFE.match(value))
+    """Allowed characters only, and not just dots (``.``/``..`` would make
+    preppy write outside its output folder)."""
+    return (isinstance(value, str) and bool(URL_SAFE.match(value))
+            and bool(value.strip('.')))
 
 
 def _is_obj(path: Path) -> bool:
@@ -51,7 +54,11 @@ def expand_inputs(paths: Iterable) -> List[Path]:
     found, bad = [], []
     for p in map(Path, paths):
         if p.is_dir():
-            found.extend(q for q in p.rglob('*') if _is_obj(q))
+            # Skip hidden entries, e.g. macOS ._name.obj files on exFAT/SMB.
+            found.extend(q for q in p.rglob('*')
+                         if _is_obj(q) and q.is_file() and not any(
+                             part.startswith('.')
+                             for part in q.relative_to(p).parts))
         elif not p.exists():
             bad.append(f'{p}: no such file or folder')
         elif not _is_obj(p):
@@ -124,16 +131,20 @@ def group_objs(objs: Sequence[Path], group_by: str = 'folder',
     if group_by not in ('folder', 'name'):
         raise ValueError(f'unknown group_by {group_by!r}')
 
-    groups: Dict[str, List] = {}
+    # Group by the folder's full path (or the raw name), so different folders
+    # that share a name stay separate objects with distinct IDs.
+    groups: Dict[object, tuple] = {}
     for path in objs:
         if group_by == 'folder':
-            key, suffix = path.parent.name, path.stem
+            raw, name, suffix = path.parent, path.parent.name, path.stem
         else:
-            key, suffix = _split_name(path.stem, separator)
-        groups.setdefault(slugify(key, 'object'), []).append((path, suffix))
+            name, suffix = _split_name(path.stem, separator)
+            raw = name
+        groups.setdefault(raw, (name, []))[1].append((path, suffix))
 
     result = {}
-    for key, members in groups.items():
+    for name, members in groups.values():
+        key = unused_name(slugify(name, 'object'), result)
         suffixes = [s for _, s in members]
         if group_by == 'folder':
             suffixes = _strip_shared_prefix(suffixes)
@@ -162,6 +173,13 @@ def check_obj(obj: Path) -> List[str]:
     if obj.stat().st_size == 0:
         return [f'{obj}: file is empty']
 
+    try:
+        return _check_materials(obj)
+    except (OSError, UnicodeDecodeError) as e:
+        return [f"{obj.name}: can't read it or its material files ({e})"]
+
+
+def _check_materials(obj: Path) -> List[str]:
     mtls = list(_mtllibs(obj))
     if not mtls:
         return [f"{obj.name}: no mtllib line, so preppy can't find its "
@@ -194,6 +212,7 @@ def validate_config(config) -> List[str]:
 
     errors = []
     prefixes: Dict[str, int] = {}
+    ids: Dict[str, int] = {}
     for i, obj in enumerate(config):
         where = f'object {i + 1}'
         if not isinstance(obj, Mapping):
@@ -205,9 +224,16 @@ def validate_config(config) -> List[str]:
         for key in ('id', 'prefix'):
             if key in obj and not is_url_safe(obj[key]):
                 errors.append(f'{where}: "{key}" must use only letters, '
-                              'digits, ".", "_" and "-"')
+                              'digits, ".", "_" and "-", and not only dots')
         if not obj.get('id'):
             errors.append(f'{where}: missing "id"')
+        elif is_url_safe(obj['id']):
+            clash = find_same_name(obj['id'], ids)
+            if clash is not None:
+                errors.append(f'{where}: "id" is already used by object '
+                              f'{ids[clash]}')
+            else:
+                ids[obj['id']] = i + 1
         if not isinstance(obj.get('title'), str) or not obj['title']:
             errors.append(f'{where}: missing "title"')
 
@@ -244,14 +270,16 @@ def _validate_variants(where: str, variants: list) -> List[str]:
                    for k in var if k not in VARIANT_KEYS]
         suffix = var.get('suffix')
         if not is_url_safe(suffix):
-            errors.append(f'{vwhere}: "suffix" is missing or uses characters '
-                          'other than letters, digits, ".", "_" and "-"')
+            errors.append(f'{vwhere}: "suffix" is missing, uses characters '
+                          'other than letters, digits, ".", "_" and "-", or '
+                          'is only dots')
         elif (clash := find_same_name(suffix, suffixes)) is not None:
             errors.append(f'{vwhere}: suffix "{suffix}" is used twice'
                           + ('' if clash == suffix else
                              f' (as "{clash}"; output file names ignore case '
                              'on macOS and Windows)'))
-        suffixes.add(suffix)
+        else:
+            suffixes.add(suffix)
         if not isinstance(var.get('obj'), str) or not var['obj']:
             errors.append(f'{vwhere}: missing "obj" (the OBJ file path)')
         defaults += var.get('default') is True
