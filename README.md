@@ -55,6 +55,8 @@ each object and variant, then asks for titles and other details:
 preppy-config meshes/ -o config.json --credit "(c) University of Kentucky"
 preppy-config meshes/*.obj --group-by name    # frag01_rgb.obj -> object frag01, variant rgb
 preppy-config new-meshes/ --append            # add objects to an existing config.json
+preppy-config PHerc0118/ --catalog-group "P.Herc. 118"   # list them together on the website
+preppy-config --edit                          # change objects already in config.json
 ```
 
 When it finishes, it prints the `preppy` command to run next.
@@ -77,16 +79,22 @@ switch between an object's variants. Choose how files are grouped into
 
 ### Answering the prompts
 
-Each prompt shows a proposed value in brackets. Press Enter to accept it, type
-your own, or type `-` to leave an optional field empty. `--yes` accepts every
-proposed value without asking, which is handy for a first draft you then edit by
-hand.
+In a terminal, each prompt starts with a proposed value already filled in:
+press Enter to keep it, edit it first, or delete it to leave an optional field
+empty. Lists, such as which variant the viewer opens first, are menus you move
+through with the arrow keys. When input comes from a pipe or script, each prompt
+reads a line instead: the proposed value is shown in brackets, Enter accepts it,
+and `-` leaves an optional field empty. `--yes` accepts every proposed value
+without asking, which is handy for a first draft you then edit by hand.
 
 | Prompt | Config field | Used for |
 | --- | --- | --- |
 | Object ID | `id` | Output folder and file names |
 | Title | `title` | Object name shown in the viewer |
-| Inventory number | `inventory` | Shown under the title in the viewer |
+| Subtitle | `subtitle` | Shown under the title in the viewer |
+| Catalog group | `group` | Group the object is listed under on the website, e.g. `P.Herc. 118`. Type `Collection > P.Herc. 118` to nest groups |
+| Name in group | `shortTitle` | The object's name under its group, e.g. `Cr. 1`. Only asked when there's a group |
+| Inventory number | `inventory` | Stored in the manifest |
 | Description | `description` | Stored in the manifest |
 | Credit line | `credit` | Stored in the manifest |
 | Capture date | `date` | Stored in the manifest |
@@ -95,15 +103,33 @@ hand.
 | Variant name | `label` | Shown in the viewer's variant switcher |
 | Variant the viewer opens first | `"default": true` | The variant that loads first |
 
-Your answers for credit line, capture date and background color are proposed
-again for the next object, so a batch only needs them typed once. To propose
-them for the first object too, pass `--credit`, `--date` and `--nodata-fill`.
+Your answers for catalog group, credit line, capture date and background color
+are proposed again for the next object, so a batch only needs them typed once.
+Catalog groups already in the config are offered as you type. To propose these
+for the first object too, pass `--catalog-group`, `--credit`, `--date` and
+`--nodata-fill`. Name in group is proposed from the title without the group's
+name, so `P.Herc. 118, Cr. 1` in group `P.Herc. 118` becomes `Cr. 1`.
 `--units` sets the units for every object without asking; preppy assumes `cm`
 when it's left out.
 
-Some fields aren't asked for: `prefix`, `titles`, `group`, `shortTitle`, and each variant's own
+Some fields aren't asked for: `prefix`, `titles`, and each variant's own
 `credit`, `date`, `method` and `description`. Add them to the file by hand if you
 need them; see the [schema](templates/prep-models.schema.json).
+
+### Editing a config
+
+`--edit` asks again about objects already in the config file (`-o`, default
+`config.json`). Pick which objects to review and which fields to ask about, such
+as only the catalog group. Each prompt proposes the object's current value, and
+the catalog group falls back to the last one you entered, so putting many
+existing objects into one group is mostly pressing Enter. The object ID, and any
+fields it doesn't ask about, are kept as they are. OBJ files given with `--edit`
+are added as new objects after the review.
+
+```shell
+preppy-config --edit -o config.json
+preppy-config --edit --yes --catalog-group "P.Herc. 118"   # group every ungrouped object
+```
 
 ### Paths and checks
 

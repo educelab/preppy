@@ -28,8 +28,9 @@ def _args(inputs, tmp_path, **over):
     defaults = dict(inputs=[str(i) for i in inputs],
                     output=str(tmp_path / 'config.json'),
                     data_root=str(tmp_path), group_by='folder', separator='_',
-                    yes=True, append=False, force=False, credit=None,
-                    date=None, nodata_fill=None, units=None)
+                    yes=True, append=False, force=False, edit=False,
+                    catalog_group=None, credit=None, date=None,
+                    nodata_fill=None, units=None)
     return Namespace(**{**defaults, **over})
 
 
@@ -150,7 +151,8 @@ def test_run_interactive_answers(tmp_path, capsys):
     _mesh(tmp_path / 'frag01' / 'frag01_rgb.obj')
     answers = [
         'bad id', 'Frag01',          # id: rejected, then accepted
-        'Fragment 1', 'INV-1', '',   # title, inventory, description (skip)
+        'Fragment 1', '', '',        # title, subtitle, catalog group (skip)
+        'INV-1', '',                 # inventory, description (skip)
         '', '2026-01-01', 'nope', '-',  # credit default, date, bad color, clear
         '', 'IR',                    # variant 1: suffix default, label
         'color', 'Color',            # variant 2: suffix, label
@@ -229,7 +231,7 @@ def test_ids_differing_only_in_case_collide(tmp_path):
 def test_prompt_rejects_case_only_variant_id(tmp_path, capsys):
     _mesh(tmp_path / 'f' / 'f_ir.obj')
     _mesh(tmp_path / 'f' / 'f_rgb.obj')
-    answers = ['', '', '', '', '', '', '',   # object fields: accept defaults
+    answers = ['', '', '', '', '', '', '', '', '',  # object fields: defaults
                '', '',                       # variant 1: ir, no name
                'IR', 'rgb', '',              # variant 2: case clash, then rgb
                '']                           # default variant
@@ -325,3 +327,193 @@ def test_validate_checks_nodata_fill():
         {'suffix': 't', 'obj': 'b.obj', 'nodataFill': 'ff7f00'}]}]
     errors = cb.validate_config(cfg)
     assert len(errors) == 1 and '"nodataFill" must be a hex color' in errors[0]
+
+
+# Catalog groups, --edit, and the terminal prompts.
+
+def test_group_text_helpers():
+    assert cb.parse_group('P.Herc. 118') == 'P.Herc. 118'
+    assert cb.parse_group(' Coll >P.Herc. 118 ') == ['Coll', 'P.Herc. 118']
+    assert cb.parse_group('') is None
+    with pytest.raises(ValueError, match='needs a title'):
+        cb.parse_group('Coll > ')
+    assert cb.format_group(['Coll', 'P.Herc. 118']) == 'Coll > P.Herc. 118'
+    assert cb.format_group('G') == 'G' and cb.format_group(None) is None
+
+
+def test_propose_short_title():
+    assert cb.propose_short_title('P.Herc. 118, Cr. 1', 'P.Herc. 118') == \
+        'Cr. 1'
+    assert cb.propose_short_title('P.Herc. 118 - Cr. 1',
+                                  ['Coll', 'P.Herc. 118']) == 'Cr. 1'
+    assert cb.propose_short_title('Avocado', 'Fruit') == 'Avocado'
+    assert cb.propose_short_title('P.Herc. 118', 'P.Herc. 118') == \
+        'P.Herc. 118'
+
+
+def test_ordered_object_puts_keys_in_schema_order():
+    obj = {'variants': [], 'group': 'G', 'title': 'T', 'id': 'A',
+           'extra': 1, 'subtitle': None}
+    assert list(cb.ordered_object(obj)) == ['id', 'title', 'group',
+                                            'variants', 'extra']
+
+
+def test_parse_picks():
+    assert make_config._parse_picks('all', 3) == [0, 1, 2]
+    assert make_config._parse_picks('3, 1-2', 4) == [0, 1, 2]
+    for bad in ('0', '5', 'x', '2-1'):
+        with pytest.raises(ValueError):
+            make_config._parse_picks(bad, 4)
+
+
+def test_run_asks_for_group_and_carries_it_forward(tmp_path):
+    _mesh(tmp_path / 'c1' / 'c1.obj')
+    _mesh(tmp_path / 'c2' / 'c2.obj')
+    answers = [
+        '', 'P.Herc. 118, Cr. 1', '',  # id, title, subtitle
+        'Coll > ', 'P.Herc. 118',      # group: empty level refused, then set
+        '',                            # name in group: proposed "Cr. 1"
+        '', '', '', '', '',            # inventory .. color
+        '', '',                        # variant ID, name
+        '', 'P.Herc. 118, Cr. 2', '',  # object 2: id, title, subtitle
+        '', '',                        # group carried forward, name proposed
+        '', '', '', '', '', '', '',
+    ]
+    config = make_config.run(_args([tmp_path], tmp_path, yes=False),
+                             _scripted(answers))
+    assert [(o['group'], o['shortTitle']) for o in config] == [
+        ('P.Herc. 118', 'Cr. 1'), ('P.Herc. 118', 'Cr. 2')]
+    assert list(config[0]) == ['id', 'title', 'group', 'shortTitle',
+                               'variants']
+
+
+def test_run_catalog_group_default_with_yes(tmp_path):
+    _mesh(tmp_path / 'c1' / 'c1.obj')
+    config = make_config.run(
+        _args([tmp_path], tmp_path, catalog_group='Coll > P.Herc. 118'),
+        _yes())
+    # The title (the id) doesn't start with the group, so no shortTitle.
+    assert config[0]['group'] == ['Coll', 'P.Herc. 118']
+    assert 'shortTitle' not in config[0]
+
+
+def _existing(tmp_path, objects):
+    (tmp_path / 'config.json').write_text(json.dumps(objects))
+
+
+def test_edit_reviews_picked_objects_and_fields(tmp_path):
+    var = {'suffix': 'rgb', 'obj': 'a/rgb.obj', 'default': True,
+           'method': 'RTI'}
+    _existing(tmp_path, [
+        {'id': 'A', 'prefix': 'pa', 'title': 'P.Herc. 1, Cr. 1',
+         'credit': 'C', 'variants': [var]},
+        {'id': 'B', 'title': 'P.Herc. 1, Cr. 2', 'variants': [var]}])
+    answers = ['all',        # objects to review
+               '2',          # fields: catalog group only
+               'P.Herc. 1', '',   # A: group, name in group (proposed)
+               '', '']            # B: group carried forward, name proposed
+    config = make_config.run(_args([], tmp_path, yes=False, edit=True),
+                             _scripted(answers))
+    assert config[0] == {'id': 'A', 'prefix': 'pa',
+                         'title': 'P.Herc. 1, Cr. 1', 'group': 'P.Herc. 1',
+                         'shortTitle': 'Cr. 1', 'credit': 'C',
+                         'variants': [var]}
+    assert (config[1]['group'], config[1]['shortTitle']) == ('P.Herc. 1',
+                                                             'Cr. 2')
+
+
+def test_edit_keeps_values_and_variant_fields_on_enter(tmp_path):
+    var = {'suffix': 'rgb', 'label': 'RGB', 'obj': 'a/rgb.obj',
+           'default': True, 'method': 'RTI'}
+    obj = {'id': 'A', 'title': 'T', 'subtitle': 'S', 'group': ['G', 'H'],
+           'shortTitle': 'Short', 'inventory': 'I', 'credit': 'C',
+           'variants': [var]}
+    _existing(tmp_path, [obj])
+    answers = ['1', 'all'] + [''] * 20
+    config = make_config.run(_args([], tmp_path, yes=False, edit=True),
+                             _scripted(answers))
+    assert config == [obj]
+
+
+def test_edit_with_yes_groups_only_ungrouped_objects(tmp_path):
+    var = {'suffix': 'rgb', 'obj': 'a.obj'}
+    _existing(tmp_path, [
+        {'id': 'A', 'title': 'A', 'variants': [var]},
+        {'id': 'B', 'title': 'B', 'group': 'Kept', 'variants': [var]}])
+    config = make_config.run(
+        _args([], tmp_path, edit=True, catalog_group='New'), _yes())
+    assert [o['group'] for o in config] == ['New', 'Kept']
+
+
+def test_edit_then_add_new_objects(tmp_path):
+    _existing(tmp_path, [{'id': 'A', 'title': 'A',
+                          'variants': [{'suffix': 's', 'obj': 'x.obj'}]}])
+    _mesh(tmp_path / 'b' / 'm.obj')
+    config = make_config.run(_args([tmp_path / 'b'], tmp_path, edit=True),
+                             _yes())
+    assert [o['id'] for o in config] == ['A', 'b']
+
+
+def test_edit_needs_an_existing_config(tmp_path):
+    with pytest.raises(SystemExit, match='nothing to edit'):
+        make_config.run(_args([], tmp_path, edit=True), _yes())
+    with pytest.raises(SystemExit, match='or --edit'):
+        make_config.run(_args([], tmp_path), _yes())
+
+
+class _FakeQuestion:
+    def __init__(self, answer):
+        self.answer = answer
+
+    def unsafe_ask(self):
+        return self.answer
+
+
+class _FakeQuestionary:
+    """Records each questionary call and answers from a script."""
+
+    def __init__(self, answers):
+        self.answers = iter(answers)
+        self.calls = []
+
+    def Choice(self, title, value=None, checked=False):
+        return (title, value, checked)
+
+    def _question(self, kind, *args, **kwargs):
+        self.calls.append((kind, args, kwargs))
+        return _FakeQuestion(next(self.answers))
+
+    def text(self, *args, **kwargs):
+        return self._question('text', *args, **kwargs)
+
+    def autocomplete(self, *args, **kwargs):
+        return self._question('autocomplete', *args, **kwargs)
+
+    def select(self, *args, **kwargs):
+        return self._question('select', *args, **kwargs)
+
+    def checkbox(self, *args, **kwargs):
+        return self._question('checkbox', *args, **kwargs)
+
+
+def test_terminal_prompter_uses_questionary_widgets(tmp_path):
+    pytest.importorskip('questionary')
+    prompter = make_config.TerminalPrompter()
+    fake = prompter.q = _FakeQuestionary(['edited', '', 'G', 1, [0]])
+
+    assert prompter.ask('Title', 'proposed', required=True) == 'edited'
+    assert prompter.ask('Subtitle', 'proposed') is None  # deleted: cleared
+    assert prompter.ask('Catalog group', suggestions=['G']) == 'G'
+    assert prompter.choose('Opens first', ['a', 'b']) == 1
+    assert prompter.choose_many('Objects', ['a', 'b']) == [0]
+
+    kinds = [kind for kind, _, _ in fake.calls]
+    assert kinds == ['text', 'text', 'autocomplete', 'select', 'checkbox']
+    assert fake.calls[0][2]['default'] == 'proposed'  # pre-filled, editable
+    assert fake.calls[2][1][1] == ['G']               # completion choices
+
+
+def test_make_prompter_plain_when_not_a_terminal(monkeypatch):
+    monkeypatch.setattr('sys.stdin.isatty', lambda: False, raising=False)
+    assert type(make_config.make_prompter(False)) is make_config.Prompter
+    assert make_config.make_prompter(True).assume_yes
