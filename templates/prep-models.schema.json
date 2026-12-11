@@ -52,9 +52,29 @@
           "additionalProperties": { "type": "string" },
           "minProperties": 1
         },
+        "subtitle": {
+          "description": "Line shown under the title in the viewer. Viewers fall back to inventory when it's absent.",
+          "type": "string"
+        },
         "inventory": {
           "description": "Inventory / shelf number.",
           "type": "string"
+        },
+        "group": {
+          "description": "Catalog group(s) this object is listed under in index.json: one group title, or a list of titles (outermost first) for nested groups. Objects with the same group title are listed together.",
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "minItems": 1
+            }
+          ]
+        },
+        "shortTitle": {
+          "description": "The object's name within its catalog group (e.g. \"Cr. 1\" under \"P.Herc. 118\"); index.json only, defaults to title. The manifest keeps the full title.",
+          "type": "string",
+          "minLength": 1
         },
         "description": { "$ref": "#/$defs/localizedString" },
         "credit": {

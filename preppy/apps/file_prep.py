@@ -16,7 +16,7 @@ Then emit a per-object ``manifest.json`` (``manifest``) and, across objects, an
 optional top-level ``index.json``. Output layout::
 
     out/
-      index.json                         # optional host archive listing
+      index.json                         # optional host catalog tree
       <prefix>/
         manifest.json                    # variants[].uri = "<prefix>_<suffix>[.<hash>].glb"
         <prefix>_<suffix>[.<hash>].glb   # one self-contained glb per variant
@@ -221,8 +221,8 @@ def _render_thumbnail(result: Mapping, dst: Path,
 def process_object(object_cfg: Mapping, *, data_root: Path, out_dir: Path,
                    tmp_dir: Path, opts: argparse.Namespace,
                    progress: Optional[tqdm] = None) -> Dict:
-    """Process one object: emit its variant glbs + ``manifest.json``; return an
-    ``index.json`` entry for it."""
+    """Process one object: emit its variant glbs + ``manifest.json``; return
+    its ``index.json`` catalog leaf with its group path."""
     object_id = object_cfg['id']
     prefix = manifest.object_prefix(object_cfg)
     variants = object_cfg.get('variants') or []
@@ -273,9 +273,10 @@ def process_object(object_cfg: Mapping, *, data_root: Path, out_dir: Path,
         if removed:
             log.info('  pruned %d stale asset(s) from %s/', len(removed), prefix)
 
-    return manifest.index_entry(
-        object_id, man.get('title', object_id),
-        manifest_uri=f'{prefix}/manifest.json', thumb=thumb_rel)
+    title = object_cfg.get('shortTitle') or man.get('title', object_id)
+    return manifest.group_path(object_cfg), manifest.index_entry(
+        object_id, title, manifest_uri=f'{prefix}/manifest.json',
+        thumb=thumb_rel)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -419,6 +420,12 @@ def main():
         config = json.load(f)
     if not isinstance(config, list):
         raise SystemExit('Input config must be a JSON array of objects.')
+    # Check catalog groups now, not after hours of processing.
+    for object_cfg in config:
+        try:
+            manifest.group_path(object_cfg)
+        except ValueError as e:
+            raise SystemExit(f'error: {config_path}: {e}')
 
     num_variants = sum(len(o.get('variants') or []) for o in config)
     log.info('Loaded: %d object(s), %d variant(s)', len(config), num_variants)
@@ -431,20 +438,20 @@ def main():
     # Tool versions are stable across the run; compute once for the hash.
     args.tool_versions = tool_versions() if args.hash_names else {}
 
-    index_objects = []
+    placed = []
     with logging_redirect_tqdm():
         outer = tqdm(config, desc='Objects')
         inner = tqdm(desc='Variants', leave=False)
         for object_cfg in outer:
             outer.set_description_str(f'Object {object_cfg.get("id", "?")}')
-            index_objects.append(process_object(
+            placed.append(process_object(
                 object_cfg, data_root=args.data_root, out_dir=out_dir,
                 tmp_dir=tmp_dir, opts=args, progress=inner))
         inner.close()
         outer.close()
 
     log.info('Writing index.json')
-    manifest.write_json(manifest.build_index(index_objects),
+    manifest.write_json(manifest.build_index(placed),
                         out_dir / 'index.json')
 
     if not args.keep_tmp and tmp_dir.exists():

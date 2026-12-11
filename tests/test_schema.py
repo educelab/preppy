@@ -65,6 +65,13 @@ def test_accepts_optional_shapes(validator):
     assert not list(validator.iter_errors(cfg))
 
 
+def test_group_is_a_title_or_a_list_of_titles(validator):
+    assert not list(validator.iter_errors(_obj(group='G', shortTitle='S')))
+    assert not list(validator.iter_errors(_obj(group=['G', 'H'])))
+    for bad in ('', [], [''], ['G', 1]):
+        assert list(validator.iter_errors(_obj(group=bad)))
+
+
 def test_config_builder_matches_schema():
     # preppy-config validates without jsonschema; keep its copy of the rules
     # in step with the schema.

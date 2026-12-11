@@ -20,7 +20,7 @@ The pipeline shells out to CLI tools that must be on `PATH` (see README for inst
 - Optional: `pymeshlab` (`.[validate]`) for the Hausdorff decimation gate.
 - Optional: `trimesh` + `pyrender` (`.[preview]`) for the rendered model-preview thumbnail (`preview.py`). Needs an offscreen GL backend; when absent the thumbnail falls back to a texture center-crop.
 
-Python deps (`natsort`, `Pillow`, `numpy`, `scipy`, `tqdm`) install via `pip install .`. `numpy`/`scipy` power the in-memory no-data fill (`texture.fill_nodata`).
+Python deps (`natsort`, `Pillow`, `numpy`, `scipy`, `tqdm`, `questionary`) install via `pip install .`. `numpy`/`scipy` power the in-memory no-data fill (`texture.fill_nodata`).
 
 ## Commands
 
@@ -31,7 +31,11 @@ npm install --prefix preppy/node        # KTX2 embed helper deps (once)
 preppy -i config.json -o out/           # batch: variants → self-contained glbs + manifest.json + index.json
 preppy-check-tools                       # report external toolchain status
 preppy-config meshes/ -o config.json     # interactively build an input config from OBJs
+preppy-config --edit -o config.json      # review existing objects (e.g. assign catalog groups)
 preppy-obj2glb -i mesh.obj -o mesh.glb  # LEGACY single OBJ → Draco GLB (deprecated)
+preppy-merge-items out1/ out2/ -o merged/          # merge output dirs (assets + index.json)
+preppy-merge-items new/ --update catalog/         # incremental merge into an existing catalog
+preppy-merge-items --update catalog/ --remove ID  # take an object out of a catalog
 preppy-merge-items a.json b.json -o merged.json   # LEGACY items.json merge (deprecated)
 ```
 
@@ -47,23 +51,24 @@ Console entrypoints in `preppy/apps/` are thin argparse CLIs over the library mo
 - **`assemble.py`** — `embed()` runs the bundled Node helper to swap each material's baseColorTexture for its KTX2 (`KHR_texture_basisu`), preserving `EXT_meshopt_compression` (only if the meshopt encoder is registered — F3) and `KHR_texture_transform`.
 - **`preview.py`** — `render_preview()` renders a **proxy model preview** for the default-variant thumbnail (trimesh loads the OBJ + computes normals; pyrender renders one offscreen 3/4-view frame). A `FilePathResolver` subclass swaps the OBJ's `map_Kd` names for the already-normalized PNGs, so the raw (possibly gigapixel) sources are never decoded. It renders the OBJ, **not** the delivered meshopt/KTX2 glb (no offline renderer reads those) — recognizable, not pixel-identical. Raises `PreviewUnavailable` when the toolchain/GL backend is missing so the orchestrator falls back to the texture crop. Gotcha: these OBJs mix `f v/vt` and bare `f v` faces, so trimesh's "mixed data" fallback drops UVs for the whole mesh (and pyrender then compile-fails on a shader sampling a compiled-out `uv_0`); `_recover_uv_by_index` rebuilds `uv[i]=vt[i]` from the file (validated: one `vt` per vertex, matching `v/vt` indices, `process=False` keeps file order), else the model renders untextured.
 - **`cache.py`** — content hash over **inputs + config + tool versions** (never the output glb — basis encoding is non-deterministic), `hashed_name()`, and `prune()`.
-- **`manifest.py`** (replaced `voyager.py`) — pure builders for the per-object `manifest.json` (flat `variants[] {id,label,uri,default}` + object metadata, `units:"cm"`, per-variant overrides) and the optional `index.json`.
+- **`manifest.py`** (replaced `voyager.py`) — pure builders for the per-object `manifest.json` (flat `variants[] {id,label,uri,default}` + object metadata, `units:"cm"`, per-variant overrides) and the `index.json` **catalog tree** — the `[{title, subitems}]` / `{title, object, manifest, thumb}` shape herc-website and the dri-voyager demo build their sidebars from. `build_index` groups `(group path, leaf)` pairs by each object's `group`; `index_leaves` walks a tree back to those pairs; `sort_index` natsorts every level.
 - **`apps/file_prep.py`** — the orchestrator. Per object, per **variant** (no grouping): resolve texture(s) → normalize + encode each → gltfpack → optional Hausdorff gate → embed all by name → one self-contained glb → manifest entry. Emits `manifest.json` per object + a top-level `index.json`. The default-variant thumbnail is a rendered model preview (`preview.render_preview`, `_render_thumbnail` helper) that falls back to a texture crop (`--thumbnail-mode texture`, or automatically when the render toolchain is unavailable).
-- **`config_builder.py` + `apps/make_config.py`** (`preppy-config`) — builds an input config from a list of OBJs/folders: groups them into objects (`--group-by folder` = one object per parent dir, `name` = split stem at last `--separator`), proposes URL-safe ids/suffixes, checks each OBJ→mtllib→map_Kd chain, then prompts (`Prompter`, scriptable via `input_fn`; `--yes` accepts proposals). `validate_config()` mirrors the schema plus cross-entry rules it can't express (ids/prefixes and suffixes unique ignoring case — output names collide on macOS/Windows — and ≤1 default) without needing `jsonschema`; `tests/test_schema.py` keeps its key sets and `URL_SAFE` in step with the schema.
+- **`config_builder.py` + `apps/make_config.py`** (`preppy-config`) — builds an input config from a list of OBJs/folders: groups them into objects (`--group-by folder` = one object per parent dir, `name` = split stem at last `--separator`), proposes URL-safe ids/suffixes, checks each OBJ→mtllib→map_Kd chain, then prompts per object, including catalog `group` (carried forward; typed `A > B` to nest) and `shortTitle` (proposed by stripping the group from the title). `--edit` re-asks picked fields of picked existing objects, keeping everything else; renaming an object ID (or its `prefix`) or a variant suffix is allowed and prints what the rename changes (output names, `?object=`/`&variant=` links). Prompts go through `Prompter` (plain lines, scriptable via `input_fn` — what the tests drive; `--yes` accepts proposals); in a TTY `make_prompter` swaps in `TerminalPrompter`, which overrides only `_read`/`choose`/`choose_many` with `questionary` widgets, so validation stays shared. `validate_config()` mirrors the schema plus cross-entry rules it can't express (ids/prefixes and suffixes unique ignoring case — output names collide on macOS/Windows — and ≤1 default) without needing `jsonschema`; `tests/test_schema.py` keeps its key sets and `URL_SAFE` in step with the schema.
+- **`apps/merge_items.py`** — merges separately-built catalogs. Input shape is auto-detected: output directories (or their `index.json`) are merged by copying each per-object subdirectory into `-o` and merging the `index.json` trees: each is flattened to `(group path, leaf)` pairs, merged by object id, and rebuilt (same-titled groups merge; earlier releases' flat `{objects}` index reads as ungrouped; collisions are planned up front so nothing is copied before the whole merge validates). `--update CATALOG` seeds the plan from an existing catalog and rewrites it in place, copying only the named sources' objects (a base object a source redeclares is replaced without `--overwrite`); `--index-only` merges the listings and copies nothing, for a catalog whose assets aren't reachable. `--remove ID` drops objects (an unknown id is an error, and so is removing an id a source provides in an `--update`) and, with `--update`, deletes the base's folder unless a kept object claims it (a renamed object with a `prefix`). Folder claims compare casefolded, since a case-only rename is the same folder on macOS/Windows; `object_subdir` refuses manifest paths that leave the catalog, since the merge copies into and deletes them. Plain `.json` inputs take the deprecated `items.json` document-list path.
 - **`convert.py` + `apps/obj_to_glb.py`** — the deprecated legacy OBJ→Draco-GLB path (kept until removed).
 
 ### Input config format
 
 The `preppy` input JSON is a flat array of **objects**, validated by `templates/prep-models.schema.json` (examples: `prep-models-example.json`, `mvs-example.json`):
 
-- An **object** needs `id`, `title`, and a `variants` array. Optional `prefix` (output folder/file prefix; defaults to `id`), `titles`, `inventory`, `description`, `credit`, `date`, `units` (default `cm`), `nodataFill`.
+- An **object** needs `id`, `title`, and a `variants` array. Optional `prefix` (output folder/file prefix; defaults to `id`), `titles`, `subtitle` (shown under the title by the viewer, which falls back to `inventory`), `inventory`, `group` (catalog group title, or a list for nested groups; index.json only), `shortTitle` (the object's name within its group in index.json; defaults to `title`), `description`, `credit`, `date`, `units` (default `cm`), `nodataFill`.
 - A **variant** needs `suffix` (stable key: names the file + is the manifest variant `id`) and `obj`. Optional `label`, `default`, `nodataFill` (resolved variant ?? object ?? CLI), and per-variant `credit`/`date`/`method`/`description`. Textures are resolved transitively from the OBJ's `map_Kd`. Relative `obj` paths resolve against `--data-root` (default CWD), not the config file's location.
 
 ### Output layout
 
 ```
 out/
-  index.json                          # optional host archive listing
+  index.json                          # catalog tree for host sites (groups → objects)
   <prefix>/
     manifest.json                     # the scene <dri-viewer> loads (holds hashed uris)
     <prefix>_<suffix>.<hash>.glb      # one self-contained glb per variant (--hash-names default on)

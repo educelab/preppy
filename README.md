@@ -55,6 +55,8 @@ each object and variant, then asks for titles and other details:
 preppy-config meshes/ -o config.json --credit "(c) University of Kentucky"
 preppy-config meshes/*.obj --group-by name    # frag01_rgb.obj -> object frag01, variant rgb
 preppy-config new-meshes/ --append            # add objects to an existing config.json
+preppy-config PHerc0118/ --catalog-group "P.Herc. 118"   # list them together on the website
+preppy-config --edit                          # change objects already in config.json
 ```
 
 When it finishes, it prints the `preppy` command to run next.
@@ -77,16 +79,22 @@ switch between an object's variants. Choose how files are grouped into
 
 ### Answering the prompts
 
-Each prompt shows a proposed value in brackets. Press Enter to accept it, type
-your own, or type `-` to leave an optional field empty. `--yes` accepts every
-proposed value without asking, which is handy for a first draft you then edit by
-hand.
+In a terminal, each prompt starts with a proposed value already filled in:
+press Enter to keep it, edit it first, or delete it to leave an optional field
+empty. Lists, such as which variant the viewer opens first, are menus you move
+through with the arrow keys. When input comes from a pipe or script, each prompt
+reads a line instead: the proposed value is shown in brackets, Enter accepts it,
+and `-` leaves an optional field empty. `--yes` accepts every proposed value
+without asking, which is handy for a first draft you then edit by hand.
 
 | Prompt | Config field | Used for |
 | --- | --- | --- |
 | Object ID | `id` | Output folder and file names |
 | Title | `title` | Object name shown in the viewer |
-| Inventory number | `inventory` | Shown under the title in the viewer |
+| Subtitle | `subtitle` | Shown under the title in the viewer |
+| Catalog group | `group` | Group the object is listed under on the website, e.g. `P.Herc. 118`. Type `Collection > P.Herc. 118` to nest groups |
+| Name in group | `shortTitle` | The object's name under its group, e.g. `Cr. 1`. Only asked when there's a group |
+| Inventory number | `inventory` | Stored in the manifest |
 | Description | `description` | Stored in the manifest |
 | Credit line | `credit` | Stored in the manifest |
 | Capture date | `date` | Stored in the manifest |
@@ -95,15 +103,43 @@ hand.
 | Variant name | `label` | Shown in the viewer's variant switcher |
 | Variant the viewer opens first | `"default": true` | The variant that loads first |
 
-Your answers for credit line, capture date and background color are proposed
-again for the next object, so a batch only needs them typed once. To propose
-them for the first object too, pass `--credit`, `--date` and `--nodata-fill`.
+Your answers for catalog group, credit line, capture date and background color
+are proposed again for the next object, so a batch only needs them typed once.
+Catalog groups already in the config are offered as you type. To propose these
+for the first object too, pass `--catalog-group`, `--credit`, `--date` and
+`--nodata-fill`. Name in group is proposed from the title without the group's
+name, so `P.Herc. 118, Cr. 1` in group `P.Herc. 118` becomes `Cr. 1`.
 `--units` sets the units for every object without asking; preppy assumes `cm`
 when it's left out.
 
 Some fields aren't asked for: `prefix`, `titles`, and each variant's own
 `credit`, `date`, `method` and `description`. Add them to the file by hand if you
 need them; see the [schema](templates/prep-models.schema.json).
+
+### Editing a config
+
+`--edit` asks again about objects already in the config file (`-o`, default
+`config.json`). Pick which objects to review and which fields to ask about, such
+as only the catalog group. Each prompt proposes the object's current value, and
+the catalog group falls back to the last one you entered, so putting many
+existing objects into one group is mostly pressing Enter. Fields it doesn't ask
+about are kept as they are. OBJ files given with `--edit` are added as new
+objects after the review.
+
+Renaming an object or variant ID renames its output files and changes its
+viewer links (`?object=`, `&variant=`), and `--edit` notes this when you do it.
+An object with a `prefix` keeps its output folder unless you change the folder
+too; `--edit` asks for it. Output you already built keeps the old names: rebuild,
+then delete the old object folder from your output. In a merged catalog, replace
+a renamed object with `preppy-merge-items rebuilt/ --update catalog/ --remove
+OLD-ID`; when only its folder changed, a plain `--update` is enough and removes
+the old folder. `preppy --prune` removes a renamed variant's old files (unless
+you build with `--no-hash-names`).
+
+```shell
+preppy-config --edit -o config.json
+preppy-config --edit --yes --catalog-group "P.Herc. 118"   # group every ungrouped object
+```
 
 ### Paths and checks
 
@@ -158,7 +194,7 @@ Output layout (per-object directory named by `prefix`, defaults to `id`):
 
 ```
 out/
-  index.json                          # optional host archive listing
+  index.json                          # catalog tree for host sites
   <prefix>/
     manifest.json                     # the scene the viewer loads
     <prefix>_<suffix>.<hash>.glb      # one self-contained glb per variant
@@ -194,6 +230,93 @@ missing the run falls back to the texture center-crop (`--thumbnail-mode
 texture`) automatically.
 
 Run `preppy -h` for the complete list.
+
+### The catalog index
+
+`index.json` lists a run's objects as the tree a host site builds its sidebar
+from. Groups hold objects, and can hold other groups:
+
+```json
+[
+  {"title": "P.Herc. 118", "subitems": [
+    {"title": "Cr. 1", "object": "PHerc0118Cr01",
+     "manifest": "PHerc0118Cr01/manifest.json",
+     "thumb": "PHerc0118Cr01/PHerc0118Cr01_thumb.jpg"}
+  ]},
+  {"title": "Avocado", "object": "avocado", "manifest": "avocado/manifest.json"}
+]
+```
+
+An object's `group` in the config names the group it's listed under: one title,
+or a list of titles for nested groups (`["Collection", "P.Herc. 118"]`). Objects
+with the same group title are listed together, and objects without a group sit
+at the top level. In the tree an object is listed by its `shortTitle` (its name
+within the group, such as `Cr. 1`), or by its `title` when that isn't set. Its
+`manifest.json` always keeps the full `title`.
+
+Groups appear in the order of their first object in the config, and objects keep
+their config order. `preppy-merge-items` sorts the merged catalog.
+
+### Merging catalogs
+
+Objects built in separate runs (or on separate machines) combine into one
+servable catalog with `preppy-merge-items`. Each object folder is copied into
+the output folder and the `index.json` catalogs are merged:
+
+```shell
+preppy-merge-items run1/ run2/ run3/ -o catalog/
+```
+
+The object ID is the merge key, and groups with the same title merge into one.
+Relative `manifest`/`thumb` URIs are preserved by keeping each object's folder
+name. Duplicate IDs across sources are an error — pass `--overwrite` to keep the
+last source's copy. Two objects can't share a folder, even one whose name
+differs only in capitalization. The whole merge is checked before anything is
+copied. `-o` replaces the output folder's `index.json`, so use `--update` to add
+to an existing catalog. Every level of the merged catalog is sorted by title in natural order
+("P.Herc. 2" before "P.Herc. 10"); `--no-sort` keeps source order instead. An
+`index.json` from an earlier preppy release, a flat `{"objects": [...]}` list,
+is read as ungrouped objects.
+
+To add a few objects to a catalog that already exists, `--update` merges them in
+place instead of rebuilding the whole thing — only the named sources' object
+folders are copied, and every other object's folder is left as it is:
+
+```shell
+preppy-merge-items rebuilt/ new/ --update catalog/
+```
+
+An object already in the catalog is replaced without `--overwrite` (that is what
+an update is), and moves if its group changed. If its folder changed, the old
+folder is deleted. Duplicate IDs *among the sources* are still an error. The
+catalog is rewritten in place, so leave out `-o`.
+
+`--index-only` merges the listings and copies or deletes no object folders, for
+a catalog whose files live somewhere this machine cannot reach — point it at a
+copy of the remote `index.json`:
+
+```shell
+preppy-merge-items new/ --update ./catalog-index/index.json --index-only
+```
+
+`--remove ID` takes an object out of a catalog: it's dropped from `index.json`
+and, with `--update`, its folder is deleted. Repeat it to remove several. After
+renaming an object, add the rebuilt object and remove the old ID in one step:
+
+```shell
+preppy-merge-items --update catalog/ --remove frag01            # just remove it
+preppy-merge-items rebuilt/ --update catalog/ --remove frag01   # replace a renamed object
+```
+
+An ID that isn't in the catalog or the sources is an error, and nothing
+changes. So is removing an ID that one of the sources provides during an
+`--update`: leave out `--remove` to replace the object with the source's copy.
+A folder another object still uses is kept. With `--index-only`, only the
+listing changes.
+
+Passing `.json` files instead of folders runs the deprecated `items.json`
+document-list merge (`--merge-duplicates`, `--sort-key`); `--update`,
+`--index-only` and `--remove` do not apply to it.
 
 ### Hosting / caching
 

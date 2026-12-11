@@ -1,0 +1,448 @@
+"""Unit tests for the catalog merge tool. The directory merge moves real assets
+around, so the collision rules (duplicate ids, shared subdirectories) and the
+up-front plan — nothing is copied until the whole merge is known to be valid —
+are what's covered here.
+"""
+
+import json
+
+import pytest
+
+from preppy import manifest
+from preppy.apps import merge_items
+
+
+def make_output_dir(root, object_id, title=None, subdir=None, group=()):
+    """Build a minimal preppy output directory with one object."""
+    subdir = subdir or object_id
+    obj_dir = root / subdir
+    obj_dir.mkdir(parents=True)
+    (obj_dir / 'manifest.json').write_text(json.dumps({'id': object_id}))
+    (obj_dir / f'{subdir}_rgb.abc12345.glb').write_bytes(b'glb')
+    leaf = manifest.index_entry(object_id, title or object_id,
+                                f'{subdir}/manifest.json',
+                                thumb=f'{subdir}/{subdir}_thumb.jpg')
+    tree = manifest.build_index([(tuple(group), leaf)])
+    (root / 'index.json').write_text(json.dumps(tree))
+    return root
+
+
+def ids(tree):
+    """A catalog tree's object ids, in order."""
+    return [leaf['object'] for _, leaf in manifest.index_leaves(tree)]
+
+
+def titles(tree):
+    """A catalog tree's object leaves as group-qualified titles, in order."""
+    return [', '.join(path + (leaf['title'],))
+            for path, leaf in manifest.index_leaves(tree)]
+
+
+def test_is_index_input(tmp_path):
+    d = tmp_path / 'out'
+    d.mkdir()
+    assert merge_items.is_index_input(d)
+    assert merge_items.is_index_input(d / 'index.json')
+    assert not merge_items.is_index_input(tmp_path / 'items.json')
+
+
+def test_load_index_accepts_dir_or_file(tmp_path):
+    make_output_dir(tmp_path / 'a', 'OBJ', group=['G'])
+    root, placed = merge_items.load_index(tmp_path / 'a')
+    assert root == tmp_path / 'a'
+    assert placed[0][0] == ('G',) and placed[0][1]['object'] == 'OBJ'
+    # The index.json itself resolves to the same root.
+    assert merge_items.load_index(tmp_path / 'a' / 'index.json')[0] == root
+
+
+def test_load_index_reads_the_old_flat_format(tmp_path):
+    (tmp_path / 'index.json').write_text(json.dumps({'objects': [
+        {'id': 'OBJ', 'title': 'Old', 'manifest': 'OBJ/manifest.json',
+         'thumb': 'OBJ/OBJ_thumb.jpg'}]}))
+    _, placed = merge_items.load_index(tmp_path)
+    assert placed == [((), {'title': 'Old', 'object': 'OBJ',
+                            'manifest': 'OBJ/manifest.json',
+                            'thumb': 'OBJ/OBJ_thumb.jpg'})]
+
+
+def test_load_index_rejects_missing_and_malformed(tmp_path):
+    (tmp_path / 'empty').mkdir()
+    with pytest.raises(FileNotFoundError, match='index.json'):
+        merge_items.load_index(tmp_path / 'empty')
+
+    bad = tmp_path / 'bad'
+    bad.mkdir()
+    (bad / 'index.json').write_text(json.dumps({'id': 'OBJ'}))
+    with pytest.raises(ValueError, match='not an index.json'):
+        merge_items.load_index(bad)
+    (bad / 'index.json').write_text(json.dumps([{'title': 'OBJ'}]))
+    with pytest.raises(ValueError, match='needs an "object"'):
+        merge_items.load_index(bad)
+
+
+def test_object_subdir_requires_a_subdirectory():
+    assert merge_items.object_subdir({'manifest': 'OBJ/manifest.json'}) == 'OBJ'
+    # The merge copies into and deletes this folder: it must stay inside.
+    for outside in ('../OBJ/manifest.json', '/abs/OBJ/manifest.json',
+                    'OBJ/../../x/manifest.json',
+                    'https://host/OBJ/manifest.json',
+                    '..\\..\\x/manifest.json', 'C:foo/manifest.json'):
+        with pytest.raises(ValueError, match="isn't in an object folder"):
+            merge_items.object_subdir({'object': 'O', 'manifest': outside})
+    with pytest.raises(ValueError, match="isn't in an object folder"):
+        merge_items.object_subdir({'object': 'OBJ',
+                                   'manifest': 'manifest.json'})
+
+
+def test_merge_output_dirs_copies_assets_and_merges_index(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'PHerc10Cr1', 'P.Herc. 10')
+    b = make_output_dir(tmp_path / 'b', 'PHerc2Cr1', 'P.Herc. 2')
+    out = tmp_path / 'merged'
+
+    tree = merge_items.merge_output_dirs([a, b], out, sort=True)
+
+    # Natural sort: 2 before 10.
+    assert ids(tree) == ['PHerc2Cr1', 'PHerc10Cr1']
+    assert json.loads((out / 'index.json').read_text()) == tree
+    # Assets came along, and the relative uris still resolve.
+    for _, leaf in manifest.index_leaves(tree):
+        assert (out / leaf['manifest']).is_file()
+        assert list((out / leaf['object']).glob('*.glb'))
+
+
+def test_merge_output_dirs_unsorted_keeps_source_order(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'B')
+    b = make_output_dir(tmp_path / 'b', 'A')
+    tree = merge_items.merge_output_dirs([a, b], tmp_path / 'out')
+    assert ids(tree) == ['B', 'A']
+
+
+def test_merge_output_dirs_merges_groups_by_title(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'H118C2', 'Cr. 2', group=['P.Herc. 118'])
+    b = make_output_dir(tmp_path / 'b', 'H10C1', 'Cr. 1', group=['P.Herc. 10'])
+    c = make_output_dir(tmp_path / 'c', 'H118C1', 'Cr. 1', group=['P.Herc. 118'])
+    d = make_output_dir(tmp_path / 'd', 'Loose')
+
+    tree = merge_items.merge_output_dirs([a, b, c, d], tmp_path / 'out',
+                                         sort=True)
+
+    assert [n['title'] for n in tree] == ['Loose', 'P.Herc. 10',
+                                          'P.Herc. 118']
+    assert titles(tree) == ['Loose', 'P.Herc. 10, Cr. 1',
+                            'P.Herc. 118, Cr. 1', 'P.Herc. 118, Cr. 2']
+
+
+def test_merge_output_dirs_refuses_duplicate_ids(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'OBJ')
+    b = make_output_dir(tmp_path / 'b', 'OBJ')
+    out = tmp_path / 'merged'
+    with pytest.raises(ValueError, match='duplicate object'):
+        merge_items.merge_output_dirs([a, b], out)
+    assert not out.exists()  # planned up front: nothing was copied
+
+
+def test_merge_output_dirs_overwrite_takes_last_source(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'OBJ', 'Old')
+    b = make_output_dir(tmp_path / 'b', 'OBJ', 'New')
+    (b / 'OBJ' / 'OBJ_rgb.abc12345.glb').write_bytes(b'newer')
+    out = tmp_path / 'merged'
+
+    tree = merge_items.merge_output_dirs([a, b], out, overwrite=True)
+
+    assert titles(tree) == ['New']
+    assert (out / 'OBJ' / 'OBJ_rgb.abc12345.glb').read_bytes() == b'newer'
+
+
+def test_merge_output_dirs_refuses_shared_subdir(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'ONE', subdir='shared')
+    b = make_output_dir(tmp_path / 'b', 'TWO', subdir='shared')
+    with pytest.raises(ValueError, match='both use folder'):
+        merge_items.merge_output_dirs([a, b], tmp_path / 'merged')
+
+
+def test_merge_output_dirs_replaces_stale_object_dir(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'OBJ')
+    out = tmp_path / 'merged'
+    stale = out / 'OBJ'
+    stale.mkdir(parents=True)
+    (stale / 'OBJ_rgb.deadbeef.glb').write_bytes(b'old generation')
+
+    merge_items.merge_output_dirs([a], out)
+
+    assert not (stale / 'OBJ_rgb.deadbeef.glb').exists()
+    assert (stale / 'OBJ_rgb.abc12345.glb').is_file()
+
+
+def test_index_root_accepts_dir_or_index_file(tmp_path):
+    assert merge_items.index_root(tmp_path / 'cat') == tmp_path / 'cat'
+    assert merge_items.index_root(tmp_path / 'cat' / 'index.json') == \
+        tmp_path / 'cat'
+
+
+def make_catalog(root, ids):
+    """Build a merged catalog holding one object per id."""
+    sources = [make_output_dir(root / f'src_{oid}', oid) for oid in ids]
+    merge_items.merge_output_dirs(sources, root / 'catalog')
+    return root / 'catalog'
+
+
+def test_update_replaces_only_the_named_object(tmp_path):
+    catalog = make_catalog(tmp_path, ['KEEP', 'STALE'])
+    (catalog / 'KEEP' / 'untouched.txt').write_text('still here')
+    new = make_output_dir(tmp_path / 'new', 'STALE', 'Rebuilt')
+    (new / 'STALE' / 'STALE_rgb.abc12345.glb').write_bytes(b'newer')
+
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog)
+
+    # The base object keeps its entry, its position, and its assets.
+    assert ids(tree) == ['KEEP', 'STALE']
+    assert (catalog / 'KEEP' / 'untouched.txt').is_file()
+    # The redeclared object was replaced without --overwrite.
+    assert titles(tree) == ['KEEP', 'Rebuilt']
+    assert (catalog / 'STALE' / 'STALE_rgb.abc12345.glb').read_bytes() == \
+        b'newer'
+    assert json.loads((catalog / 'index.json').read_text()) == tree
+
+
+def test_update_moves_a_regrouped_object(tmp_path):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    new = make_output_dir(tmp_path / 'new', 'B', group=['G'])
+
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog)
+
+    assert titles(tree) == ['A', 'G, B']
+
+
+def test_update_appends_new_objects(tmp_path):
+    catalog = make_catalog(tmp_path, ['A'])
+    new = make_output_dir(tmp_path / 'new', 'B')
+
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog)
+
+    assert ids(tree) == ['A', 'B']
+    assert (catalog / 'B' / 'manifest.json').is_file()
+
+
+def test_update_still_refuses_duplicates_among_sources(tmp_path):
+    catalog = make_catalog(tmp_path, ['OBJ'])
+    a = make_output_dir(tmp_path / 'a', 'OBJ')
+    b = make_output_dir(tmp_path / 'b', 'OBJ')
+    with pytest.raises(ValueError, match='duplicate object'):
+        merge_items.merge_output_dirs([a, b], catalog, base=catalog)
+
+
+def test_update_refuses_subdir_claimed_by_another_object(tmp_path):
+    catalog = make_catalog(tmp_path, ['ONE'])
+    other = make_output_dir(tmp_path / 'other', 'TWO', subdir='ONE')
+    with pytest.raises(ValueError, match='both use folder'):
+        merge_items.merge_output_dirs([other], catalog, base=catalog)
+
+
+def test_index_only_merges_listings_without_assets(tmp_path):
+    # A catalog whose assets are elsewhere (a remote host): only its index.json
+    # is reachable, and no source directory is copied.
+    remote = tmp_path / 'remote'
+    remote.mkdir()
+    (remote / 'index.json').write_text(json.dumps(
+        [{'title': 'A', 'object': 'A', 'manifest': 'A/manifest.json'}]))
+    new = make_output_dir(tmp_path / 'new', 'B')
+
+    tree = merge_items.merge_output_dirs([new], remote, base=remote,
+                                         index_only=True)
+
+    assert ids(tree) == ['A', 'B']
+    assert not (remote / 'B').exists()
+    assert json.loads((remote / 'index.json').read_text()) == tree
+
+
+def test_index_only_accepts_an_index_file_as_the_source(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'A')
+    out = tmp_path / 'listing'
+    tree = merge_items.merge_output_dirs([a / 'index.json'], out,
+                                         index_only=True)
+    assert ids(tree) == ['A']
+    assert not (out / 'A').exists()
+
+
+def test_merge_duplicates_legacy_items():
+    data = [{'title': 'A', 'document': 'a.json'},
+            {'title': 'A', 'document': 'a.json'},
+            {'title': 'G', 'subitems': [{'title': 'S', 'document': 's.json'}]},
+            {'title': 'G', 'subitems': [{'title': 'T', 'document': 't.json'}]}]
+    merged = merge_items.merge_duplicates(data, 'title')
+    assert merge_items.get_num_docs(merged) == (3, 1)
+
+
+def test_remove_deletes_the_object_and_its_listing(tmp_path):
+    catalog = make_catalog(tmp_path, ['KEEP', 'GONE'])
+    tree = merge_items.merge_output_dirs([], catalog, base=catalog,
+                                         remove=['GONE'])
+    assert ids(tree) == ['KEEP']
+    assert not (catalog / 'GONE').exists()
+    assert (catalog / 'KEEP' / 'manifest.json').is_file()
+    assert ids(json.loads((catalog / 'index.json').read_text())) == ['KEEP']
+
+
+def test_remove_old_id_after_a_rename(tmp_path):
+    catalog = make_catalog(tmp_path, ['frag01'])
+    new = make_output_dir(tmp_path / 'new', 'fragment-01')
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog,
+                                         remove=['frag01'])
+    assert ids(tree) == ['fragment-01']
+    assert not (catalog / 'frag01').exists()
+    assert (catalog / 'fragment-01' / 'manifest.json').is_file()
+
+
+def test_remove_keeps_a_folder_the_renamed_object_still_uses(tmp_path):
+    # Renaming an object with a prefix keeps its folder: the new id claims
+    # it, so removing the old id must not be a collision or delete it.
+    catalog = make_output_dir(tmp_path / 'catalog', 'OLD', subdir='pa')
+    new = make_output_dir(tmp_path / 'new', 'NEW', subdir='pa')
+    (new / 'pa' / 'pa_rgb.abc12345.glb').write_bytes(b'rebuilt')
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog,
+                                         remove=['OLD'])
+    assert ids(tree) == ['NEW']
+    assert (catalog / 'pa' / 'pa_rgb.abc12345.glb').read_bytes() == b'rebuilt'
+
+
+def test_remove_unknown_id_changes_nothing(tmp_path):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    before = (catalog / 'index.json').read_text()
+    new = make_output_dir(tmp_path / 'new', 'C')
+    with pytest.raises(ValueError, match="can't remove 'TYPO'"):
+        merge_items.merge_output_dirs([new], catalog, base=catalog,
+                                      remove=['A', 'TYPO'])
+    assert (catalog / 'A').is_dir() and not (catalog / 'C').exists()
+    assert (catalog / 'index.json').read_text() == before
+
+
+def test_remove_with_index_only_keeps_assets(tmp_path):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    tree = merge_items.merge_output_dirs([], catalog, base=catalog,
+                                         remove=['B'], index_only=True)
+    assert ids(tree) == ['A']
+    assert (catalog / 'B').is_dir()
+
+
+def test_remove_in_a_fresh_merge_leaves_the_source_out(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'A')
+    b = make_output_dir(tmp_path / 'b', 'B')
+    out = tmp_path / 'out'
+    tree = merge_items.merge_output_dirs([a, b], out, remove=['B'])
+    assert ids(tree) == ['A']
+    assert not (out / 'B').exists()
+    assert (b / 'B').is_dir()  # sources are never touched
+
+
+def _cli(monkeypatch, *argv):
+    monkeypatch.setattr('sys.argv', ['preppy-merge-items', *map(str, argv)])
+    merge_items.main()
+
+
+def test_cli_remove_without_sources(tmp_path, monkeypatch, capsys):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    _cli(monkeypatch, '--update', catalog, '--remove', 'B')
+    assert capsys.readouterr().out.startswith(
+        "Removed 1 object. The catalog in '")
+    assert ids(json.loads((catalog / 'index.json').read_text())) == ['A']
+
+
+def test_cli_remove_errors(tmp_path, monkeypatch, capsys):
+    catalog = make_catalog(tmp_path, ['A'])
+    (tmp_path / 'items.json').write_text('[]')
+    for argv, message in (
+            ((), 'or --update CATALOG with --remove'),
+            (('--update', catalog), 'or --update CATALOG with --remove'),
+            (('--update', catalog, '--remove', 'Z'), "can't remove 'Z'"),
+            ((tmp_path / 'items.json', '--remove', 'A'),
+             '--remove only applies when merging output folders'),
+            ((catalog, tmp_path / 'buidl'), "can't find"),
+            ((tmp_path / 'items.json', '--update', catalog, '--index-only'),
+             '--update and --index-only only apply')):
+        with pytest.raises(SystemExit):
+            _cli(monkeypatch, *argv)
+        assert message in capsys.readouterr().err
+
+
+# Regression tests for the PR #4 code review findings.
+
+def test_merge_into_one_of_its_sources_keeps_its_objects(tmp_path):
+    a = make_output_dir(tmp_path / 'run1', 'A')
+    b = make_output_dir(tmp_path / 'run2', 'B')
+    tree = merge_items.merge_output_dirs([a, b], a)
+    assert ids(tree) == ['A', 'B']
+    assert (a / 'A' / 'manifest.json').is_file()
+    assert (a / 'B' / 'manifest.json').is_file()
+
+
+def test_update_frees_the_folder_of_an_object_that_moved(tmp_path):
+    catalog = make_output_dir(tmp_path / 'catalog', 'A', subdir='X')
+    moved = make_output_dir(tmp_path / 'moved', 'A', subdir='Y')
+    tree = merge_items.merge_output_dirs([moved], catalog, base=catalog)
+    assert [l['manifest'] for _, l in manifest.index_leaves(tree)] == [
+        'Y/manifest.json']
+    assert not (catalog / 'X').exists()
+
+    # The freed folder can be claimed by another object.
+    other = make_output_dir(tmp_path / 'other', 'C', subdir='X')
+    tree = merge_items.merge_output_dirs([other], catalog, base=catalog)
+    assert ids(tree) == ['A', 'C'] and (catalog / 'X').is_dir()
+
+
+def test_failed_copy_leaves_the_old_assets(tmp_path, monkeypatch):
+    catalog = make_catalog(tmp_path, ['A'])
+    new = make_output_dir(tmp_path / 'new', 'A', 'Rebuilt')
+
+    def full_disk(src, dst):
+        (dst / 'partial').mkdir(parents=True)
+        raise OSError('No space left on device')
+
+    monkeypatch.setattr(merge_items.shutil, 'copytree', full_disk)
+    with pytest.raises(OSError, match='No space'):
+        merge_items.merge_output_dirs([new], catalog, base=catalog)
+    assert (catalog / 'A' / 'manifest.json').is_file()
+    assert sorted(p.name for p in catalog.iterdir()) == ['A', 'index.json']
+
+
+# UX review findings.
+
+def test_update_refuses_to_add_and_remove_the_same_id(tmp_path):
+    # Removing an ID a source provides would drop the rebuilt copy too.
+    catalog = make_output_dir(tmp_path / 'catalog', 'A', subdir='pa')
+    moved = make_output_dir(tmp_path / 'moved', 'A', subdir='pb')
+    with pytest.raises(ValueError, match='leave out --remove A'):
+        merge_items.merge_output_dirs([moved], catalog, base=catalog,
+                                      remove=['A'])
+    assert (catalog / 'pa').is_dir()
+
+
+def test_case_only_rename_keeps_the_new_folder(tmp_path):
+    catalog = make_catalog(tmp_path, ['frag01'])
+    new = make_output_dir(tmp_path / 'new', 'Frag01')
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog,
+                                         remove=['frag01'])
+    assert [l['manifest'] for _, l in manifest.index_leaves(tree)] == [
+        'Frag01/manifest.json']
+    assert (catalog / 'Frag01' / 'manifest.json').is_file()
+
+
+def test_folders_differing_only_in_case_collide(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'ONE', subdir='obj')
+    b = make_output_dir(tmp_path / 'b', 'TWO', subdir='OBJ')
+    with pytest.raises(ValueError, match='both use folder'):
+        merge_items.merge_output_dirs([a, b], tmp_path / 'merged')
+
+
+def test_load_index_names_a_file_that_is_not_json(tmp_path):
+    (tmp_path / 'index.json').write_text('{not json')
+    with pytest.raises(ValueError, match="can't read .*index.json.*not valid"):
+        merge_items.load_index(tmp_path)
+
+
+def test_summary_uses_plurals(tmp_path, monkeypatch, capsys):
+    a = make_output_dir(tmp_path / 'a', 'A')
+    b = make_output_dir(tmp_path / 'b', 'B')
+    _cli(monkeypatch, a, b, '-o', tmp_path / 'out')
+    out = capsys.readouterr().out
+    assert out.startswith('Merged 2 sources. The catalog in')
+    assert out.rstrip().endswith('now lists 2 objects.')

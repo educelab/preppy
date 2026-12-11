@@ -15,7 +15,7 @@ from typing import (Container, Dict, Iterable, List, Mapping, Optional,
 
 from natsort import natsorted
 
-from preppy.manifest import object_prefix
+from preppy.manifest import group_path, object_prefix
 from preppy.obj_helpers import _mtllibs, parse_material_textures
 from preppy.texture import parse_hex_color
 
@@ -26,8 +26,9 @@ ALLOWED_CHARS = 'letters, digits, ".", "_" and "-"'
 _UNSAFE_RUN = re.compile(r'[^A-Za-z0-9._-]+')
 _BOUNDARY = '_-. '
 
-OBJECT_KEYS = {'id', 'prefix', 'title', 'titles', 'inventory', 'description',
-               'credit', 'date', 'units', 'nodataFill', 'variants'}
+OBJECT_KEYS = {'id', 'prefix', 'title', 'titles', 'subtitle', 'inventory',
+               'group', 'shortTitle', 'description', 'credit', 'date',
+               'units', 'nodataFill', 'variants'}
 VARIANT_KEYS = {'suffix', 'label', 'obj', 'default', 'nodataFill', 'credit',
                 'date', 'method', 'description'}
 
@@ -255,6 +256,15 @@ def validate_config(config) -> List[str]:
                           f'{first[0]}')
         if not isinstance(obj.get('title'), str) or not obj['title']:
             errors.append(f'{where}: missing "title"')
+        try:
+            group_path(obj)
+        except ValueError:
+            errors.append(f'{where}: "group" must be a title or a list of '
+                          f'titles, none of them empty')
+        if 'shortTitle' in obj and (not isinstance(obj['shortTitle'], str)
+                                    or not obj['shortTitle']):
+            errors.append(f'{where}: "shortTitle" must be non-empty text; '
+                          f'leave it out to list the object by its title')
         errors += _check_fill(where, obj)
 
         prefix = object_prefix(obj)
@@ -301,25 +311,79 @@ def _validate_variants(where: str, variants: list) -> List[str]:
     return errors
 
 
+#: Object keys in the order the schema documents them; others follow.
+OBJECT_KEY_ORDER = ('id', 'prefix', 'title', 'titles', 'subtitle', 'inventory',
+                    'group', 'shortTitle', 'description', 'credit', 'date',
+                    'units', 'nodataFill', 'variants')
+VARIANT_KEY_ORDER = ('suffix', 'label', 'obj', 'default', 'nodataFill',
+                     'credit', 'date', 'method', 'description')
+
+#: Separates nested catalog groups when one is typed as text.
+GROUP_SEP = '>'
+
+
+def _ordered(entry: Mapping, order: Sequence[str]) -> Dict:
+    """``entry`` with known keys in ``order``, then any others; None dropped."""
+    keys = [k for k in order if k in entry]
+    keys += [k for k in entry if k not in order]
+    return {k: entry[k] for k in keys if entry[k] is not None}
+
+
+def ordered_object(obj: Mapping) -> Dict:
+    """An object entry with keys in schema order; None values dropped."""
+    return _ordered(obj, OBJECT_KEY_ORDER)
+
+
+def ordered_variant(var: Mapping) -> Dict:
+    """A variant entry with keys in schema order; None values dropped."""
+    return _ordered(var, VARIANT_KEY_ORDER)
+
+
+def format_group(group) -> Optional[str]:
+    """A config ``group`` as typed text: ``"Collection > P.Herc. 118"``."""
+    if not group:
+        return None
+    path = [group] if isinstance(group, str) else group
+    return f' {GROUP_SEP} '.join(path)
+
+
+def parse_group(text: Optional[str]):
+    """Typed group text as a config ``group``: a title, a list of titles when
+    nested, or None. Raises ``ValueError`` on an empty level."""
+    if not text:
+        return None
+    path = [t.strip() for t in text.split(GROUP_SEP)]
+    if not all(path):
+        raise ValueError(f'Each group needs a title on both sides of '
+                         f'"{GROUP_SEP}", e.g. "Collection {GROUP_SEP} '
+                         f'P.Herc. 118".')
+    return path[0] if len(path) == 1 else path
+
+
+def propose_short_title(title: str, group) -> str:
+    """An object's proposed name within its group: its title without a
+    leading group title, so "P.Herc. 118, Cr. 1" under "P.Herc. 118" is
+    "Cr. 1". Otherwise the title itself."""
+    if group:
+        inner = group if isinstance(group, str) else group[-1]
+        if title.startswith(inner):
+            rest = title[len(inner):].lstrip(' ,;:-/\u2013\u2014')
+            if rest:
+                return rest
+    return title
+
+
 def build_variant(suffix: str, obj: str, *, label: Optional[str] = None,
                   default: bool = False) -> Dict:
     """A variant entry with keys in the documented order; empty fields omitted."""
-    var = {'suffix': suffix}
-    if label:
-        var['label'] = label
-    var['obj'] = obj
-    if default:
-        var['default'] = True
-    return var
+    return ordered_variant({'suffix': suffix, 'label': label or None,
+                            'obj': obj, 'default': True if default else None})
 
 
 def build_object(object_id: str, title: str, variants: List[Dict],
                  **fields) -> Dict:
     """An object entry; ``fields`` holds optional metadata (empty ones dropped)."""
-    obj = {'id': object_id, 'title': title}
-    for key in ('inventory', 'description', 'credit', 'date', 'units',
-                'nodataFill'):
-        if fields.get(key):
-            obj[key] = fields[key]
-    obj['variants'] = variants
-    return obj
+    keep = {k: v for k, v in fields.items()
+            if k in OBJECT_KEY_ORDER and v}
+    return ordered_object({'id': object_id, 'title': title, **keep,
+                           'variants': variants})

@@ -110,13 +110,14 @@ Then emit the per-object manifest (flat `variants[]`) + append to optional
 
 ### A4. Manifest output
 The per-object manifest is the widget's input. `index.json` is an **optional**
-flat listing for host pages only.
+catalog tree for host pages only (groups from each object's `group`, leaves
+titled by `shortTitle`; it began as a flat `{objects: [...]}` listing).
 ```jsonc
 // index.json (optional — host archive UI only)
-{ "objects": [
-    { "id":"PHerc1061Cr05", "title":"P.Herc. 1061, Cr. 5",
+[ { "title":"P.Herc. 1061", "subitems":[
+    { "title":"Cr. 5", "object":"PHerc1061Cr05",
       "manifest":"PHerc1061Cr05/manifest.json",
-      "thumb":"PHerc1061Cr05/PHerc1061Cr05_thumb.jpg" } ] }
+      "thumb":"PHerc1061Cr05/PHerc1061Cr05_thumb.jpg" } ] } ]
 
 // PHerc1061Cr05.json  (the scene the widget loads)  — see ADR-0002 (amended)
 { "id":"PHerc1061Cr05", "title":"…", "inventory":"…", "description":"…",
@@ -160,7 +161,10 @@ mogrify — cheap, no offscreen GL. (Loose end: rendered 3D thumbs later.)
 
 ### A6. CLI
 Keep console-script entry; add `--ktx2-mode {uastc,etc1s}`, `--decimate-error`,
-`--no-decimate`, keep `--uri`, `--keep-tmp`. `merge_items` → `merge_index` later.
+`--no-decimate`, keep `--uri`, `--keep-tmp`. `merge_items` keeps its name (no
+rename to `merge_index`); it gained the output-directory merge alongside the
+legacy `items.json` one, plus `--update CATALOG` (merge in place, touching only
+the named objects) and `--index-only` (listings without assets).
 
 ---
 
