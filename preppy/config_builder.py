@@ -1,0 +1,284 @@
+"""Pure helpers for building a ``preppy`` input config from a list of OBJ files.
+
+Groups OBJs into objects (by parent folder, or by splitting the filename),
+proposes URL-safe ids/suffixes, sanity-checks each OBJ's material chain, and
+validates the finished config against the same rules as
+``templates/prep-models.schema.json``. The interactive layer lives in
+``preppy.apps.make_config``.
+"""
+
+import os
+import re
+from pathlib import Path
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence
+
+from natsort import natsorted
+
+from preppy.obj_helpers import _mtllibs, parse_material_textures
+from preppy.texture import parse_hex_color
+
+URL_SAFE = re.compile(r'^[A-Za-z0-9._-]+$')
+_UNSAFE_RUN = re.compile(r'[^A-Za-z0-9._-]+')
+_BOUNDARY = '_-. '
+
+OBJECT_KEYS = {'id', 'prefix', 'title', 'titles', 'inventory', 'description',
+               'credit', 'date', 'units', 'nodataFill', 'variants'}
+VARIANT_KEYS = {'suffix', 'label', 'obj', 'default', 'nodataFill', 'credit',
+                'date', 'method', 'description'}
+
+
+def slugify(name: str, fallback: str = 'item') -> str:
+    """Make ``name`` URL-safe by collapsing disallowed runs to ``-``."""
+    slug = _UNSAFE_RUN.sub('-', name).strip('-')
+    return slug or fallback
+
+
+def is_url_safe(value: str) -> bool:
+    return isinstance(value, str) and bool(URL_SAFE.match(value))
+
+
+def _is_obj(path: Path) -> bool:
+    return path.suffix.lower() == '.obj'
+
+
+def expand_inputs(paths: Iterable) -> List[Path]:
+    """Resolve the CLI's inputs to OBJ files; directories contribute every
+    ``*.obj`` beneath them. Order is natural-sorted and de-duplicated.
+
+    Raises ``ValueError`` naming every input that doesn't exist or isn't an
+    OBJ file, so a typo stops the run instead of landing in the config.
+    """
+    found, bad = [], []
+    for p in map(Path, paths):
+        if p.is_dir():
+            found.extend(q for q in p.rglob('*') if _is_obj(q))
+        elif not p.exists():
+            bad.append(f'{p}: no such file or folder')
+        elif not _is_obj(p):
+            bad.append(f'{p}: not an OBJ file')
+        else:
+            found.append(p)
+    if bad:
+        raise ValueError('\n'.join(bad))
+    unique = {p.resolve(): None for p in found}
+    return natsorted(unique, key=str)
+
+
+def _split_name(stem: str, separator: str):
+    """Split a filename stem at its last ``separator`` -> (object, variant)."""
+    head, sep, tail = stem.rpartition(separator)
+    if not sep or not head or not tail:
+        return stem, stem
+    return head, tail
+
+
+def _strip_shared_prefix(stems: Sequence[str]) -> List[str]:
+    """Drop a prefix shared by every stem, cut back to a word boundary, so
+    ``obj01_rgb`` / ``obj01_ir`` propose ``rgb`` / ``ir``."""
+    if len(stems) < 2:
+        return list(stems)
+    common = os.path.commonprefix(list(stems))
+    cut = max((i + 1 for i, c in enumerate(common) if c in _BOUNDARY),
+              default=0)
+    stripped = [s[cut:] for s in stems]
+    return stripped if all(stripped) else list(stems)
+
+
+def same_name(a: str, b: str) -> bool:
+    """Whether two IDs would name the same file on a case-insensitive
+    filesystem (macOS, Windows), where ``ir`` and ``IR`` collide."""
+    return a.casefold() == b.casefold()
+
+
+def find_same_name(name: str, taken: Iterable[str]) -> Optional[str]:
+    """The entry of ``taken`` that ``name`` collides with, if any."""
+    return next((t for t in taken if same_name(name, t)), None)
+
+
+def unused_name(proposed: str, taken: Iterable[str]) -> str:
+    """``proposed``, or ``proposed-2``, ``-3``… if it collides with ``taken``."""
+    taken = list(taken)
+    candidate, n = proposed, 1
+    while find_same_name(candidate, taken) is not None:
+        n += 1
+        candidate = f'{proposed}-{n}'
+    return candidate
+
+
+def _dedupe(names: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    for name in names:
+        out.append(unused_name(name, out))
+    return out
+
+
+def group_objs(objs: Sequence[Path], group_by: str = 'folder',
+               separator: str = '_') -> Dict[str, List[Dict]]:
+    """Group OBJs into ``{object_id: [{'path', 'suffix'}, ...]}``.
+
+    ``folder``: one object per parent directory; suffixes come from the file
+    stems, minus any prefix they all share. ``name``: split each stem at the
+    last ``separator`` into object id and suffix (all files may share a folder).
+    Object order follows the first appearance of each id.
+    """
+    if group_by not in ('folder', 'name'):
+        raise ValueError(f'unknown group_by {group_by!r}')
+
+    groups: Dict[str, List] = {}
+    for path in objs:
+        if group_by == 'folder':
+            key, suffix = path.parent.name, path.stem
+        else:
+            key, suffix = _split_name(path.stem, separator)
+        groups.setdefault(slugify(key, 'object'), []).append((path, suffix))
+
+    result = {}
+    for key, members in groups.items():
+        suffixes = [s for _, s in members]
+        if group_by == 'folder':
+            suffixes = _strip_shared_prefix(suffixes)
+        suffixes = _dedupe([slugify(s, 'variant') for s in suffixes])
+        result[key] = [{'path': p, 'suffix': s}
+                       for (p, _), s in zip(members, suffixes)]
+    return result
+
+
+def config_obj_path(obj: Path, data_root: Path) -> str:
+    """The ``obj`` value to write: relative to ``data_root`` when the file lives
+    under it (how ``preppy`` resolves it), else absolute. Always POSIX-style."""
+    obj, data_root = Path(obj).resolve(), Path(data_root).resolve()
+    try:
+        return obj.relative_to(data_root).as_posix()
+    except ValueError:
+        return obj.as_posix()
+
+
+def check_obj(obj: Path) -> List[str]:
+    """Problems that would stop ``preppy`` resolving this OBJ's texture(s).
+    Empty when the OBJ -> mtllib -> map_Kd chain is intact."""
+    obj = Path(obj)
+    if not obj.is_file():
+        return [f'{obj}: file not found']
+    if obj.stat().st_size == 0:
+        return [f'{obj}: file is empty']
+
+    mtls = list(_mtllibs(obj))
+    if not mtls:
+        return [f"{obj.name}: no mtllib line, so preppy can't find its "
+                'texture']
+    missing = [m for m in mtls if not m.is_file()]
+    if missing:
+        return [f'{obj.name}: material file not found: {m}' for m in missing]
+
+    textures = parse_material_textures(obj)
+    if not textures:
+        if len(mtls) == 1:
+            return [f'{obj.name}: its material file has no map_Kd texture']
+        return [f'{obj.name}: its material files have no map_Kd texture']
+    return [f'{obj.name}: texture not found: {t}'
+            for t in textures.values() if not t.is_file()]
+
+
+def normalize_hex(color: str) -> str:
+    """Validate a hex color and return it as ``#RRGGBB``."""
+    r, g, b = parse_hex_color(color)
+    return f'#{r:02X}{g:02X}{b:02X}'
+
+
+def validate_config(config) -> List[str]:
+    """Check a config against the schema's rules, plus the cross-entry rules the
+    schema can't express (unique object ids/prefixes, unique suffixes, at most
+    one default per object). Returns human-readable errors; empty means valid."""
+    if not isinstance(config, list) or not config:
+        return ['config must be a non-empty JSON array of objects']
+
+    errors = []
+    prefixes: Dict[str, int] = {}
+    for i, obj in enumerate(config):
+        where = f'object {i + 1}'
+        if not isinstance(obj, Mapping):
+            errors.append(f'{where}: must be a JSON object')
+            continue
+        where = f'object {i + 1} ({obj.get("id", "?")})'
+        errors += [f'{where}: unknown field "{k}"'
+                   for k in obj if k not in OBJECT_KEYS]
+        for key in ('id', 'prefix'):
+            if key in obj and not is_url_safe(obj[key]):
+                errors.append(f'{where}: "{key}" must use only letters, '
+                              'digits, ".", "_" and "-"')
+        if not obj.get('id'):
+            errors.append(f'{where}: missing "id"')
+        if not isinstance(obj.get('title'), str) or not obj['title']:
+            errors.append(f'{where}: missing "title"')
+
+        prefix = obj.get('prefix') or obj.get('id')
+        if isinstance(prefix, str):
+            clash = find_same_name(prefix, prefixes)
+            if clash is not None:
+                errors.append(f'{where}: output folder "{prefix}" is already '
+                              f'used by object {prefixes[clash]}'
+                              + ('' if clash == prefix else f' ("{clash}")')
+                              + '; give one of them a different "id" or '
+                              '"prefix"')
+            else:
+                prefixes[prefix] = i + 1
+
+        variants = obj.get('variants')
+        if not isinstance(variants, list) or not variants:
+            errors.append(f'{where}: needs at least one variant')
+            continue
+        errors += _validate_variants(where, variants)
+    return errors
+
+
+def _validate_variants(where: str, variants: list) -> List[str]:
+    errors = []
+    suffixes = set()
+    defaults = 0
+    for j, var in enumerate(variants):
+        vwhere = f'{where}, variant {j + 1}'
+        if not isinstance(var, Mapping):
+            errors.append(f'{vwhere}: must be a JSON object')
+            continue
+        errors += [f'{vwhere}: unknown field "{k}"'
+                   for k in var if k not in VARIANT_KEYS]
+        suffix = var.get('suffix')
+        if not is_url_safe(suffix):
+            errors.append(f'{vwhere}: "suffix" is missing or uses characters '
+                          'other than letters, digits, ".", "_" and "-"')
+        elif (clash := find_same_name(suffix, suffixes)) is not None:
+            errors.append(f'{vwhere}: suffix "{suffix}" is used twice'
+                          + ('' if clash == suffix else
+                             f' (as "{clash}"; output file names ignore case '
+                             'on macOS and Windows)'))
+        suffixes.add(suffix)
+        if not isinstance(var.get('obj'), str) or not var['obj']:
+            errors.append(f'{vwhere}: missing "obj" (the OBJ file path)')
+        defaults += var.get('default') is True
+    if defaults > 1:
+        errors.append(f'{where}: more than one variant is marked default')
+    return errors
+
+
+def build_variant(suffix: str, obj: str, *, label: Optional[str] = None,
+                  default: bool = False) -> Dict:
+    """A variant entry with keys in the documented order; empty fields omitted."""
+    var = {'suffix': suffix}
+    if label:
+        var['label'] = label
+    var['obj'] = obj
+    if default:
+        var['default'] = True
+    return var
+
+
+def build_object(object_id: str, title: str, variants: List[Dict],
+                 **fields) -> Dict:
+    """An object entry; ``fields`` holds optional metadata (empty ones dropped)."""
+    obj = {'id': object_id, 'title': title}
+    for key in ('inventory', 'description', 'credit', 'date', 'units',
+                'nodataFill'):
+        if fields.get(key):
+            obj[key] = fields[key]
+    obj['variants'] = variants
+    return obj

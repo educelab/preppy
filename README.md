@@ -45,6 +45,86 @@ The `preview` line is informational: it renders a tiny offscreen frame to confir
 the `preview` extra and a GL backend actually work. When it reports `SKIP`, the
 pipeline still runs — thumbnails fall back to a texture crop.
 
+## Creating a config
+
+`preppy-config` writes the input config for you. Give it your OBJ files, or the
+folders that hold them. It groups the files into objects, proposes an ID for
+each object and variant, then asks for titles and other details:
+
+```shell
+preppy-config meshes/ -o config.json --credit "(c) University of Kentucky"
+preppy-config meshes/*.obj --group-by name    # frag01_rgb.obj -> object frag01, variant rgb
+preppy-config new-meshes/ --append            # add objects to an existing config.json
+```
+
+When it finishes, it prints the `preppy` command to run next.
+
+### Grouping files into objects
+
+Each OBJ file becomes one **variant**, such as RGB or IR, and the viewer can
+switch between an object's variants. Choose how files are grouped into
+**objects** to match your folders:
+
+- `--group-by folder` (default): one object per folder. `frag01/frag01_rgb.obj`
+  and `frag01/frag01_ir.obj` become object `frag01` with variants `rgb` and
+  `ir`. A start shared by every file name in the folder, like `frag01_`, is
+  left out of the variant IDs.
+- `--group-by name`: split each file name at its last `_` (set another
+  character with `--separator`). Use this when the variants of one object are in
+  one folder together, or each in a folder of their own:
+  `Original/possum_detail2.obj` and `UV/possum_uv.obj` become object `possum`
+  with variants `detail2` and `uv`.
+
+### Answering the prompts
+
+Each prompt shows a proposed value in brackets. Press Enter to accept it, type
+your own, or type `-` to leave an optional field empty. `--yes` accepts every
+proposed value without asking, which is handy for a first draft you then edit by
+hand.
+
+| Prompt | Config field | Used for |
+| --- | --- | --- |
+| Object ID | `id` | Output folder and file names |
+| Title | `title` | Object name shown in the viewer |
+| Inventory number | `inventory` | Shown under the title in the viewer |
+| Description | `description` | Stored in the manifest |
+| Credit line | `credit` | Stored in the manifest |
+| Capture date | `date` | Stored in the manifest |
+| Texture background color to paint over | `nodataFill` | Solid color filling the unused parts of the texture, which preppy replaces so it doesn't bleed into the edges |
+| Variant ID | `suffix` | Variant file names and links to a variant |
+| Variant name | `label` | Shown in the viewer's variant switcher |
+| Variant the viewer opens first | `"default": true` | The variant that loads first |
+
+Your answers for credit line, capture date and background color are proposed
+again for the next object, so a batch only needs them typed once. To propose
+them for the first object too, pass `--credit`, `--date` and `--nodata-fill`.
+`--units` sets the units for every object without asking; preppy assumes `cm`
+when it's left out.
+
+Some fields aren't asked for: `prefix`, `titles`, and each variant's own
+`credit`, `date`, `method` and `description`. Add them to the file by hand if you
+need them; see the [schema](templates/prep-models.schema.json).
+
+### Paths and checks
+
+OBJ paths are written relative to `--data-root` (default: the current folder).
+Pass the same folder to `preppy --data-root` when you build. Files outside it are
+written with their full path.
+
+Before asking anything, `preppy-config`:
+
+- stops if an input doesn't exist or isn't an OBJ file;
+- warns about any OBJ whose material (`.mtl`) or texture file is missing, since
+  preppy will fail on it until it's fixed;
+- stops if the config file already exists. Use `--append` to add objects to it,
+  or `--force` to replace it.
+
+IDs may only use letters, digits, `.`, `_` and `-`. Object IDs and variant IDs
+within an object must be unique even ignoring capitalization: `ir` and `IR`
+would name the same file on macOS and Windows.
+
+Run `preppy-config -h` for every option.
+
 ## Usage
 
 `preppy` turns source OBJs + textures into **one self-contained `.glb`
@@ -61,6 +141,9 @@ The input config is a flat array of **objects**, each with a flat `variants[]`
 full schema and [`templates/mvs-example.json`](templates/mvs-example.json) for a
 worked example. Each variant's texture(s) are resolved transitively from its
 OBJ's `map_Kd` — no texture paths in the config normally.
+
+To write a config by answering prompts instead of by hand, see
+[Creating a config](#creating-a-config).
 
 Relative `obj` paths resolve against `--data-root` (default: the current working
 directory), so the config file can live anywhere:
