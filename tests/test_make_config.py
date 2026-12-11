@@ -536,6 +536,7 @@ def test_edit_renames_an_object_and_notes_what_changes(tmp_path, capsys):
     assert 'only in capitalization' in out
     assert 'frag01/ -> fragment-01/' in out
     assert '?object=frag01 -> ?object=fragment-01' in out
+    assert '--remove frag01' in out
     assert 'fragment-01_ir.* -> fragment-01_IR.*' in out
     assert '&variant=ir -> &variant=IR' in out
 

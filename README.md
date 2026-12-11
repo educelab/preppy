@@ -130,8 +130,9 @@ Renaming an object or variant ID renames its output files and changes its
 viewer links (`?object=`, `&variant=`), and `--edit` notes this when you do it.
 An object with a `prefix` keeps its output folder unless you change the folder
 too; `--edit` asks for it. Output you already built keeps the old names: rebuild,
-then delete the old object folder and take the old object out of any catalog
-you merged it into. `preppy --prune` removes a renamed variant's old files.
+then delete the old object folder, or swap the object in a merged catalog with
+`preppy-merge-items rebuilt/ --update catalog/ --remove OLD-ID`. `preppy --prune`
+removes a renamed variant's old files.
 
 ```shell
 preppy-config --edit -o config.json
@@ -294,9 +295,22 @@ remote `index.json`:
 preppy-merge-items new/ --update ./catalog-index/index.json --index-only
 ```
 
+`--remove ID` takes an object out of a catalog: it's dropped from `index.json`
+and, with `--update`, its folder is deleted. Repeat it to remove several. After
+renaming an object, add the rebuilt object and remove the old ID in one step:
+
+```shell
+preppy-merge-items --update catalog/ --remove frag01            # just remove it
+preppy-merge-items rebuilt/ --update catalog/ --remove frag01   # replace a renamed object
+```
+
+An ID that isn't in the catalog or the sources is an error, and nothing
+changes. A folder another object still uses is kept. With `--index-only`, only
+the listing changes.
+
 Passing `.json` files instead of directories runs the deprecated `items.json`
-document-list merge (`--merge-duplicates`, `--sort-key`); `--update` and
-`--index-only` do not apply to it.
+document-list merge (`--merge-duplicates`, `--sort-key`); `--update`,
+`--index-only` and `--remove` do not apply to it.
 
 ### Hosting / caching
 

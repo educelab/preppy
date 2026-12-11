@@ -82,6 +82,12 @@ def test_load_index_rejects_missing_and_malformed(tmp_path):
 
 def test_object_subdir_requires_a_subdirectory():
     assert merge_items.object_subdir({'manifest': 'OBJ/manifest.json'}) == 'OBJ'
+    # The merge copies into and deletes this folder: it must stay inside.
+    for outside in ('../OBJ/manifest.json', '/abs/OBJ/manifest.json',
+                    'OBJ/../../x/manifest.json',
+                    'https://host/OBJ/manifest.json'):
+        with pytest.raises(ValueError, match='per-object subdirectory'):
+            merge_items.object_subdir({'object': 'O', 'manifest': outside})
     with pytest.raises(ValueError, match='per-object subdirectory'):
         merge_items.object_subdir({'object': 'OBJ',
                                    'manifest': 'manifest.json'})
@@ -264,3 +270,89 @@ def test_merge_duplicates_legacy_items():
             {'title': 'G', 'subitems': [{'title': 'T', 'document': 't.json'}]}]
     merged = merge_items.merge_duplicates(data, 'title')
     assert merge_items.get_num_docs(merged) == (3, 1)
+
+
+def test_remove_deletes_the_object_and_its_listing(tmp_path):
+    catalog = make_catalog(tmp_path, ['KEEP', 'GONE'])
+    tree = merge_items.merge_output_dirs([], catalog, base=catalog,
+                                         remove=['GONE'])
+    assert ids(tree) == ['KEEP']
+    assert not (catalog / 'GONE').exists()
+    assert (catalog / 'KEEP' / 'manifest.json').is_file()
+    assert ids(json.loads((catalog / 'index.json').read_text())) == ['KEEP']
+
+
+def test_remove_old_id_after_a_rename(tmp_path):
+    catalog = make_catalog(tmp_path, ['frag01'])
+    new = make_output_dir(tmp_path / 'new', 'fragment-01')
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog,
+                                         remove=['frag01'])
+    assert ids(tree) == ['fragment-01']
+    assert not (catalog / 'frag01').exists()
+    assert (catalog / 'fragment-01' / 'manifest.json').is_file()
+
+
+def test_remove_keeps_a_folder_the_renamed_object_still_uses(tmp_path):
+    # Renaming an object with a prefix keeps its folder: the new id claims
+    # it, so removing the old id must not be a collision or delete it.
+    catalog = make_output_dir(tmp_path / 'catalog', 'OLD', subdir='pa')
+    new = make_output_dir(tmp_path / 'new', 'NEW', subdir='pa')
+    (new / 'pa' / 'pa_rgb.abc12345.glb').write_bytes(b'rebuilt')
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog,
+                                         remove=['OLD'])
+    assert ids(tree) == ['NEW']
+    assert (catalog / 'pa' / 'pa_rgb.abc12345.glb').read_bytes() == b'rebuilt'
+
+
+def test_remove_unknown_id_changes_nothing(tmp_path):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    before = (catalog / 'index.json').read_text()
+    new = make_output_dir(tmp_path / 'new', 'C')
+    with pytest.raises(ValueError, match="can't remove 'TYPO'"):
+        merge_items.merge_output_dirs([new], catalog, base=catalog,
+                                      remove=['A', 'TYPO'])
+    assert (catalog / 'A').is_dir() and not (catalog / 'C').exists()
+    assert (catalog / 'index.json').read_text() == before
+
+
+def test_remove_with_index_only_keeps_assets(tmp_path):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    tree = merge_items.merge_output_dirs([], catalog, base=catalog,
+                                         remove=['B'], index_only=True)
+    assert ids(tree) == ['A']
+    assert (catalog / 'B').is_dir()
+
+
+def test_remove_in_a_fresh_merge_leaves_the_source_out(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'A')
+    b = make_output_dir(tmp_path / 'b', 'B')
+    out = tmp_path / 'out'
+    tree = merge_items.merge_output_dirs([a, b], out, remove=['B'])
+    assert ids(tree) == ['A']
+    assert not (out / 'B').exists()
+    assert (b / 'B').is_dir()  # sources are never touched
+
+
+def _cli(monkeypatch, *argv):
+    monkeypatch.setattr('sys.argv', ['preppy-merge-items', *map(str, argv)])
+    merge_items.main()
+
+
+def test_cli_remove_without_sources(tmp_path, monkeypatch, capsys):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    _cli(monkeypatch, '--update', catalog, '--remove', 'B')
+    assert 'Removed 1 object(s)' in capsys.readouterr().out
+    assert ids(json.loads((catalog / 'index.json').read_text())) == ['A']
+
+
+def test_cli_remove_errors(tmp_path, monkeypatch, capsys):
+    catalog = make_catalog(tmp_path, ['A'])
+    for argv, message in (
+            ((), 'or --update CATALOG with --remove'),
+            (('--update', catalog), 'or --update CATALOG with --remove'),
+            (('--update', catalog, '--remove', 'Z'), "can't remove 'Z'"),
+            ((tmp_path / 'items.json', '--remove', 'A'),
+             '--remove only applies')):
+        with pytest.raises(SystemExit):
+            _cli(monkeypatch, *argv)
+        assert message in capsys.readouterr().err

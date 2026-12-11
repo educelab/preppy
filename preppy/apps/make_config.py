@@ -404,8 +404,10 @@ def _ask_id(prompter: Prompter, obj: Mapping,
         print('    Note: this renames the object\'s\n'
               + ''.join(f'      - {c}\n' for c in changes)
               + '    Output you already built, and any catalog you merged it '
-                'into, keep\n    the old name until you rebuild and remove '
-                'the old folder and listing.')
+                'into, keep\n    the old name. After rebuilding, swap it in a '
+                'catalog with\n'
+                f'      preppy-merge-items <build>/ --update <catalog>/ '
+                f'--remove {old_id}')
     return out
 
 
