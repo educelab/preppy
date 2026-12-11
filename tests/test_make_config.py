@@ -409,7 +409,7 @@ def test_edit_reviews_picked_objects_and_fields(tmp_path):
          'credit': 'C', 'variants': [var]},
         {'id': 'B', 'title': 'P.Herc. 1, Cr. 2', 'variants': [var]}])
     answers = ['all',        # objects to review
-               '2',          # fields: catalog group only
+               '3',          # fields: catalog group only
                'P.Herc. 1', '',   # A: group, name in group (proposed)
                '', '']            # B: group carried forward, name proposed
     config = make_config.run(_args([], tmp_path, yes=False, edit=True),
@@ -517,3 +517,47 @@ def test_make_prompter_plain_when_not_a_terminal(monkeypatch):
     monkeypatch.setattr('sys.stdin.isatty', lambda: False, raising=False)
     assert type(make_config.make_prompter(False)) is make_config.Prompter
     assert make_config.make_prompter(True).assume_yes
+
+
+def test_edit_renames_an_object_and_notes_what_changes(tmp_path, capsys):
+    var = {'suffix': 'ir', 'obj': 'a/ir.obj', 'default': True}
+    _existing(tmp_path, [{'id': 'frag01', 'title': 'F', 'variants': [var]},
+                         {'id': 'B', 'title': 'B', 'variants': [var]}])
+    answers = ['1', '1, 6',            # object 1; ID and variants
+               'B', 'b', 'fragment-01',  # taken, case clash, then accepted
+               'IR', 'infrared', '']   # variant: renamed, name
+    config = make_config.run(_args([], tmp_path, yes=False, edit=True),
+                             _scripted(answers))
+    assert config[0]['id'] == 'fragment-01'
+    assert config[0]['variants'] == [{'suffix': 'IR', 'label': 'infrared',
+                                      'obj': 'a/ir.obj', 'default': True}]
+    out = capsys.readouterr().out
+    assert 'already used by another object' in out
+    assert 'only in capitalization' in out
+    assert 'frag01/ -> fragment-01/' in out
+    assert '?object=frag01 -> ?object=fragment-01' in out
+    assert 'fragment-01_ir.* -> fragment-01_IR.*' in out
+    assert '&variant=ir -> &variant=IR' in out
+
+
+def test_edit_rename_with_prefix_asks_for_the_folder(tmp_path, capsys):
+    var = {'suffix': 'ir', 'obj': 'a.obj'}
+    _existing(tmp_path, [{'id': 'A', 'prefix': 'pa', 'title': 'A',
+                          'variants': [var]},
+                         {'id': 'B', 'title': 'B', 'variants': [var]}])
+    answers = ['1', '1',
+               'A2',          # new ID; the folder is set by prefix
+               'B', 'pa2']    # folder: B's is taken, then accepted
+    config = make_config.run(_args([], tmp_path, yes=False, edit=True),
+                             _scripted(answers))
+    assert (config[0]['id'], config[0]['prefix']) == ('A2', 'pa2')
+    out = capsys.readouterr().out
+    assert 'pa/ -> pa2/' in out and '?object=A -> ?object=A2' in out
+
+
+def test_edit_keeping_the_id_prints_no_note(tmp_path, capsys):
+    _existing(tmp_path, [{'id': 'A', 'title': 'A',
+                          'variants': [{'suffix': 'ir', 'obj': 'a.obj'}]}])
+    make_config.run(_args([], tmp_path, yes=False, edit=True),
+                    _scripted(['1', '1', '']))
+    assert 'Note:' not in capsys.readouterr().out

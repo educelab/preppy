@@ -37,6 +37,7 @@ examples:
 
 #: Field sets ``--edit`` can review, as (key, menu label).
 SECTIONS = (
+    ('id', 'Object ID and output folder'),
     ('title', 'Title and subtitle'),
     ('group', 'Catalog group and name in group'),
     ('details', 'Inventory number and description'),
@@ -304,11 +305,14 @@ def _ask_fields(prompter: Prompter, current: Mapping, sections: Container[str],
 
 
 def _ask_variants(prompter: Prompter, variants: List[Dict],
-                  names: List[str], default: int) -> List[Dict]:
+                  names: List[str], default: int, *,
+                  folder: Optional[str] = None) -> List[Dict]:
     """Ask for each variant's ID and name, then which opens first.
 
     ``names`` labels each variant (its OBJ file name); ``default`` is the index
-    proposed to open first. Other variant fields are kept as they are.
+    proposed to open first. Other variant fields are kept as they are. With
+    ``folder`` (the object's output folder, when editing) a renamed variant
+    gets a note on what changes.
     """
     out, choices = [], []
     suffixes: Dict[str, str] = {}
@@ -322,6 +326,14 @@ def _ask_variants(prompter: Prompter, variants: List[Dict],
                                                 'in this object'),
                               indent=4)
         suffixes[cb.name_key(suffix)] = suffix
+        old = var.get('suffix')
+        if folder and old and suffix != old and not prompter.assume_yes:
+            print(f"      Note: this renames the variant's\n"
+                  f'        - files: {folder}_{old}.* -> {folder}_{suffix}.*\n'
+                  f'        - viewer links: &variant={old} -> '
+                  f'&variant={suffix}\n'
+                  f'      Rebuild with preppy --prune to remove the old '
+                  f'files.')
         label = prompter.ask('Variant name', var.get('label'),
                              note='shown in the viewer', indent=4)
         out.append({**var, 'suffix': suffix, 'label': label, 'default': None})
@@ -361,16 +373,57 @@ def prompt_object(prompter: Prompter, proposed_id: str, members: List[Dict], *,
                            units=carried.get('units'))
 
 
+def _ask_id(prompter: Prompter, obj: Mapping,
+            taken_ids: Dict[str, str]) -> Dict:
+    """Ask for an existing object's ID, and its output folder when it sets
+    one (``prefix``); note what a rename changes.
+
+    ``taken_ids`` holds the other objects' IDs and folders by ``name_key``.
+    """
+    old_id, old_prefix = obj['id'], obj.get('prefix')
+    new_id = prompter.ask(
+        'Object ID', old_id, required=True,
+        note='used in links' if old_prefix else
+             'output folder, file names and links',
+        convert=_url_safe(taken_ids, 'Object ID', 'by another object'))
+    out = {'id': new_id}
+    if old_prefix:
+        out['prefix'] = prompter.ask(
+            'Output folder', old_prefix, required=True,
+            note='output folder and file names',
+            convert=_url_safe(taken_ids, 'Output folder', 'by another object'))
+
+    old_folder, new_folder = old_prefix or old_id, out.get('prefix') or new_id
+    changes = []
+    if new_folder != old_folder:
+        changes.append(f'output folder and files: {old_folder}/ -> '
+                       f'{new_folder}/')
+    if new_id != old_id:
+        changes.append(f'viewer links: ?object={old_id} -> ?object={new_id}')
+    if changes and not prompter.assume_yes:
+        print('    Note: this renames the object\'s\n'
+              + ''.join(f'      - {c}\n' for c in changes)
+              + '    Output you already built, and any catalog you merged it '
+                'into, keep\n    the old name until you rebuild and remove '
+                'the old folder and listing.')
+    return out
+
+
 def review_object(prompter: Prompter, obj: Mapping,
                   sections: Container[str], *, carried: Dict,
-                  known_groups: List[str], units: Optional[str] = None) -> Dict:
+                  known_groups: List[str], units: Optional[str] = None,
+                  taken_ids: Optional[Dict[str, str]] = None) -> Dict:
     """Ask again for an existing object's fields in ``sections``, proposing
-    its current values; returns the updated entry. Fields not asked about,
-    and its ID, are kept."""
-    fields = _ask_fields(prompter, obj, sections, title_default=obj['id'],
-                         carried=carried, known_groups=known_groups,
-                         carry_provenance=False)
-    updated = {**obj, **fields}
+    its current values; returns the updated entry. Fields not asked about are
+    kept. ``taken_ids`` (the other objects' IDs and folders) is needed to
+    rename it."""
+    updated = dict(obj)
+    if 'id' in sections:
+        updated.update(_ask_id(prompter, obj, taken_ids or {}))
+    updated.update(_ask_fields(prompter, obj, sections,
+                               title_default=updated['id'], carried=carried,
+                               known_groups=known_groups,
+                               carry_provenance=False))
     if units:
         updated['units'] = units
     if 'variants' in sections:
@@ -379,7 +432,7 @@ def review_object(prompter: Prompter, obj: Mapping,
                         if v.get('default')), 0)
         updated['variants'] = _ask_variants(
             prompter, variants, [Path(v['obj']).name for v in variants],
-            default)
+            default, folder=manifest.object_prefix(updated))
     return cb.ordered_object(updated)
 
 
@@ -545,9 +598,13 @@ def _review(config: List[Dict], prompter: Prompter, *, carried: Dict,
     for n, i in enumerate(picked, 1):
         if not prompter.assume_yes:
             print(f'\nObject {n} of {len(picked)}: {config[i]["id"]}')
+        # Names the other objects use now, earlier renames included.
+        taken = {cb.name_key(name): name
+                 for j, o in enumerate(config) if j != i
+                 for name in (o['id'], manifest.object_prefix(o))}
         config[i] = review_object(prompter, config[i], sections,
                                   carried=carried, known_groups=known_groups,
-                                  units=units)
+                                  units=units, taken_ids=taken)
 
 
 def run(args: argparse.Namespace, prompter: Prompter) -> List[Dict]:

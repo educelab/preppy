@@ -122,9 +122,16 @@ need them; see the [schema](templates/prep-models.schema.json).
 `config.json`). Pick which objects to review and which fields to ask about, such
 as only the catalog group. Each prompt proposes the object's current value, and
 the catalog group falls back to the last one you entered, so putting many
-existing objects into one group is mostly pressing Enter. The object ID, and any
-fields it doesn't ask about, are kept as they are. OBJ files given with `--edit`
-are added as new objects after the review.
+existing objects into one group is mostly pressing Enter. Fields it doesn't ask
+about are kept as they are. OBJ files given with `--edit` are added as new
+objects after the review.
+
+Renaming an object or variant ID renames its output files and changes its
+viewer links (`?object=`, `&variant=`), and `--edit` notes this when you do it.
+An object with a `prefix` keeps its output folder unless you change the folder
+too; `--edit` asks for it. Output you already built keeps the old names: rebuild,
+then delete the old object folder and take the old object out of any catalog
+you merged it into. `preppy --prune` removes a renamed variant's old files.
 
 ```shell
 preppy-config --edit -o config.json
