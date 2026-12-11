@@ -582,3 +582,18 @@ def test_edit_keeps_the_listing_name_of_a_grouped_object(tmp_path):
     _existing(tmp_path, [obj])
     config = make_config.run(_args([], tmp_path, edit=True), _yes())
     assert 'shortTitle' not in config[0]
+
+
+# UX review findings: the rename note's next steps.
+
+def test_rename_steps_match_what_changed():
+    steps = make_config._rename_steps
+    folder_only = steps('A', 'A', 'pa', 'pb')
+    assert 'delete pa/ from your output' in folder_only
+    assert '--remove' not in folder_only and '--update <catalog>/' in folder_only
+
+    id_only = steps('A', 'A2', 'pa', 'pa')
+    assert 'delete' not in id_only and '--remove A' in id_only
+
+    case_only = steps('frag01', 'Frag01', 'frag01', 'Frag01')
+    assert 'delete' not in case_only and '--remove frag01' in case_only

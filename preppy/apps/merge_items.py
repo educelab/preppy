@@ -102,6 +102,11 @@ def index_root(path):
     return path.parent if path.name == INDEX_NAME else path
 
 
+def _count(n, singular):
+    """``1 object`` / ``2 objects``."""
+    return f'{n} {singular}{"" if n == 1 else "s"}'
+
+
 def load_index(path):
     """Load an output directory's catalog; return ``(root_dir, placed)``.
 
@@ -114,17 +119,22 @@ def load_index(path):
     root = index_root(path)
     index = root / INDEX_NAME
     if not index.is_file():
-        raise FileNotFoundError(f"no '{INDEX_NAME}' in '{root}'")
+        raise FileNotFoundError(f"no {INDEX_NAME} in '{root}': give a folder "
+                                f'preppy wrote, or its {INDEX_NAME}')
 
-    with index.open(encoding='utf8') as f:
-        data = json.load(f)
+    try:
+        with index.open(encoding='utf8') as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise ValueError(f"can't read '{index}': not valid JSON ({e})") \
+            from None
     if isinstance(data, dict) and isinstance(data.get('objects'), list):
         data = [manifest.index_entry(o.get('id'), o.get('title') or o.get('id'),
                                      o.get('manifest'), thumb=o.get('thumb'))
                 for o in data['objects']]
     if not isinstance(data, list):
-        raise ValueError(f"'{index}' is not an index.json (not a catalog "
-                         f"tree)")
+        raise ValueError(f"'{index}' is not an index.json written by preppy "
+                         f'(expected a list of groups and objects)')
     try:
         return index.parent, list(manifest.index_leaves(data))
     except ValueError as e:
@@ -141,10 +151,11 @@ def object_subdir(entry):
     parts = PurePosixPath(manifest_uri).parts
     if (len(parts) < 2 or '://' in manifest_uri or parts[0] in ('/', '.', '..')
             or '..' in parts or '\\' in parts[0] or ':' in parts[0]):
+        oid = entry.get('object')
         raise ValueError(
-            f"object '{entry.get('object')}' manifest '{manifest_uri}' is "
-            f'not in a per-object subdirectory of the catalog; nothing to '
-            f'merge')
+            f"can't merge object '{oid}': its manifest '{manifest_uri}' isn't "
+            f"in an object folder of the catalog, such as "
+            f"'{oid}/manifest.json'")
     return parts[0]
 
 
@@ -155,20 +166,22 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=()):
     to list; each leaf keeps its group path. Duplicate object ids across
     sources are an error unless ``overwrite``, in which case the last source
     wins. Two different objects claiming the same subdirectory is always an
-    error — one would clobber the other's assets.
+    error — one would clobber the other's assets. Folder names compare
+    ignoring case, as they do on macOS and Windows.
 
     ``base`` is an existing catalog seeding the merge (an incremental update):
     its objects are planned with a ``src_dir`` of ``None`` — already in place,
     nothing to copy — and keep their position in the listing. A source
     redeclaring one replaces it without ``overwrite``; that is the point.
 
-    Objects whose id is in ``remove`` are left out wherever they appear; an id
-    found nowhere is an error. ``removed_dirs`` names the base's subdirectories
-    they leave behind, unless a kept object uses the same one.
+    Objects whose id is in ``remove`` are left out; an id found nowhere is an
+    error, and so is one a source provides in an update (adding and removing
+    it at once). ``removed_dirs`` names the base's subdirectories left
+    behind, unless a kept object uses the same one.
     """
     remove = set(remove)
     planned = OrderedDict()
-    claimed = {}
+    claimed = {}  # folder name, casefolded -> object id
     replaceable = set()
     found = set()
     vacated = []
@@ -181,28 +194,32 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=()):
             oid = leaf['object']
             subdir = object_subdir(leaf)
             if oid in remove:
+                if base is not None and not is_base:
+                    raise ValueError(
+                        f"'{oid}' is both in '{root}' and in --remove. To "
+                        f"replace it with that copy, leave out --remove {oid}")
                 found.add(oid)
                 if is_base:
                     vacated.append(subdir)
                 continue
 
-            owner = claimed.get(subdir)
+            owner = claimed.get(subdir.casefold())
             if owner is not None and owner != oid:
                 raise ValueError(
-                    f"objects '{owner}' and '{oid}' both use subdirectory "
+                    f"objects '{owner}' and '{oid}' both use folder "
                     f"'{subdir}'")
             if oid in planned and oid not in replaceable and not overwrite:
                 raise ValueError(
-                    f"duplicate object '{oid}' in '{root}'; pass --overwrite "
-                    f'to let the last source win')
+                    f"duplicate object '{oid}': '{root}' has it too. Add "
+                    f"--overwrite to keep the last source's copy")
 
             # A replaced object that moved folders frees its old one.
             prev = planned.get(oid)
-            if prev is not None and prev[1] != subdir:
-                claimed.pop(prev[1], None)
+            if prev is not None and prev[1].casefold() != subdir.casefold():
+                claimed.pop(prev[1].casefold(), None)
                 if prev[0] is None:
                     vacated.append(prev[1])
-            claimed[subdir] = oid
+            claimed[subdir.casefold()] = oid
             src = None if is_base else root / subdir
             planned[oid] = (src, subdir, path, leaf)
             if is_base:
@@ -212,9 +229,12 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=()):
 
     missing = sorted(remove - found)
     if missing:
-        raise ValueError(f"can't remove {', '.join(map(repr, missing))}: "
-                         f'no such object')
-    removed_dirs = [d for d in dict.fromkeys(vacated) if d not in claimed]
+        raise ValueError(f"can't remove {', '.join(map(repr, missing))}: no "
+                         f'object has that ID in the catalog or the sources')
+    # Keep a folder a kept object uses, even under other capitalization:
+    # on macOS and Windows it's the same folder.
+    removed_dirs = [d for d in dict.fromkeys(vacated)
+                    if d.casefold() not in claimed]
     return list(planned.values()), removed_dirs
 
 
@@ -260,7 +280,8 @@ def merge_output_dirs(sources, out_dir, *, overwrite=False, sort=False,
     if not index_only:
         for src, subdir, _, _ in planned:
             if src is not None and not src.is_dir():
-                raise FileNotFoundError(f"missing object directory '{src}'")
+                raise FileNotFoundError(f"can't find object folder '{src}' "
+                                        f'listed in its {INDEX_NAME}')
         for src, subdir, _, _ in planned:
             # A source that is the output itself is already in place.
             dst = out_dir / subdir
@@ -286,11 +307,11 @@ def merge_indexes(args):
                              index_only=args.index_only, remove=remove)
     count = sum(1 for _ in manifest.index_leaves(tree))
     target = out_dir / INDEX_NAME if args.index_only else out_dir
-    done = [f'merged {len(args.items)} source(s)'] if args.items else []
+    done = [f'merged {_count(len(args.items), "source")}'] if args.items else []
     if remove:
-        done.append(f'removed {len(set(remove))} object(s)')
-    print(f"{', '.join(done).capitalize()}: {count} object(s) in "
-          f"'{target}'")
+        done.append(f'removed {_count(len(set(remove)), "object")}')
+    print(f"{' and '.join(done).capitalize()}. The catalog in '{target}' now "
+          f'lists {_count(count, "object")}.')
 
 
 def merge_legacy_items(args):
@@ -331,54 +352,79 @@ def merge_legacy_items(args):
     print('Done')
 
 
+EXAMPLES = '''\
+examples:
+  preppy-merge-items run1/ run2/ -o catalog/       # merge two builds into a new catalog
+  preppy-merge-items new/ --update catalog/        # add or replace objects
+  preppy-merge-items rebuilt/ --update catalog/ --remove frag01   # after renaming frag01
+  preppy-merge-items --update catalog/ --remove frag01            # take an object out
+'''
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description='Merge preppy output directories (or legacy items.json '
-                    'files) into one catalog.')
+        prog='preppy-merge-items',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description='Merge preppy output folders into one catalog for the '
+                    'website, or add\nobjects to an existing catalog and remove '
+                    'them. Also merges legacy\nitems.json files.',
+        epilog=EXAMPLES)
     parser.add_argument('items', metavar='PATH', type=str, nargs='*',
-                        help='Output directories (or their index.json), or '
-                             'legacy items.json files. Optional with --update '
-                             'and --remove')
+                        help='preppy output folders (or their index.json) to '
+                             'merge, or legacy items.json files. Leave them '
+                             'out to only remove objects with --update and '
+                             '--remove')
     parser.add_argument('-o', '--output-file', metavar='PATH', type=str,
                         default=None,
-                        help='Output directory for a directory merge (default '
-                             '\'merged\'), else the merged items list '
-                             '(default \'merged.json\')')
+                        help='Folder to write the merged catalog to (default: '
+                             'merged). Its index.json is replaced, so use '
+                             '--update to add to an existing catalog. For '
+                             'items.json files, the file to write (default: '
+                             'merged.json)')
     parser.add_argument('--sort', default=True,
                         action=argparse.BooleanOptionalAction,
-                        help='Sort the merged entries; a directory merge '
-                             'natural-sorts every catalog level by title')
+                        help='Sort the merged catalog by title within each '
+                             'group, with numbers in order (P.Herc. 2 before '
+                             'P.Herc. 10). items.json files are sorted by '
+                             '--sort-key instead (default: on)')
     parser.add_argument('--sort-key', default=None, type=str,
                         choices=['title', 'document'],
-                        help='items.json merge: key to sort the merged '
-                             'entries by (default: title)')
+                        help='items.json files only: the key to sort by '
+                             '(default: title)')
     parser.add_argument('--overwrite', default=False, action='store_true',
-                        help='Directory merge: let the last source win when '
-                             'two sources provide the same object id')
+                        help='When two sources have the same object ID, keep '
+                             'the last source\'s copy instead of stopping')
     parser.add_argument('--update', metavar='CATALOG', type=str, default=None,
-                        help='Directory merge: merge the sources into an '
-                             'existing catalog (a directory or its '
-                             'index.json) in place, replacing only their '
-                             'objects and leaving the rest untouched')
+                        help='Add the sources\' objects to an existing catalog '
+                             '(a folder or its index.json), replacing any with '
+                             'the same ID and removing their old folders. '
+                             'Other objects\' folders are kept as they are')
     parser.add_argument('--index-only', default=False, action='store_true',
-                        help='Directory merge: merge the index.json listings '
-                             'without copying or deleting any assets')
+                        help='Only merge the index.json listings; copy and '
+                             'delete no object folders. Use it for a catalog '
+                             'on another machine: point --update at a copy of '
+                             'its index.json')
     parser.add_argument('--remove', metavar='ID', action='append',
-                        help='Directory merge: take this object out of the '
-                             'result (repeat for more). With --update it is '
-                             'also deleted from the catalog folder, e.g. the '
-                             'old ID after a rename')
+                        help='Leave the object with this ID out of the merged '
+                             'catalog; repeat for more. With --update, its '
+                             'folder is deleted from the catalog too (not '
+                             'with --index-only). Use it to drop an object\'s '
+                             'old ID after renaming it')
     parser.add_argument('--merge-duplicates', default=True,
                         action=argparse.BooleanOptionalAction,
-                        help='items.json merge: merge duplicate entries '
+                        help='items.json files only: merge duplicate entries '
                              '(title and document match)')
     args = parser.parse_args()
 
     if args.update and args.output_file:
-        parser.error('--update rewrites the catalog in place; -o is unused')
+        parser.error('--update writes into the catalog you name, so leave '
+                     'out -o')
     if not args.items and not (args.update and args.remove):
-        parser.error('give output directories to merge, or --update CATALOG '
-                     'with --remove ID')
+        parser.error('give the output folders to merge, or --update CATALOG '
+                     'with --remove ID to only remove objects')
+    missing = [i for i in args.items if not Path(i).exists()]
+    if missing:
+        parser.error(f"can't find {', '.join(repr(i) for i in missing)}")
 
     dir_only = (('--update', args.update), ('--index-only', args.index_only),
                 ('--remove', args.remove))
@@ -386,17 +432,19 @@ def main():
     index_inputs = [is_index_input(i) for i in args.items]
     if all(index_inputs):
         if args.sort_key:
-            parser.error('--sort-key only applies to an items.json merge; a '
-                         'directory merge sorts by title')
+            parser.error('--sort-key only applies to items.json files; output '
+                         'folders are sorted by title')
         try:
             merge_indexes(args)
         except (ValueError, OSError) as e:
             parser.error(str(e))
     elif any(index_inputs):
-        parser.error('cannot mix output directories and items.json files')
+        parser.error("can't merge output folders and items.json files "
+                     'together; merge each kind separately')
     elif dir_flags:
-        parser.error(f'{", ".join(dir_flags)} only applies to an '
-                     f'output-directory merge')
+        verb = 'applies' if len(dir_flags) == 1 else 'apply'
+        parser.error(f'{" and ".join(dir_flags)} only {verb} when merging '
+                     f'output folders, not items.json files')
     else:
         merge_legacy_items(args)
 

@@ -130,9 +130,11 @@ Renaming an object or variant ID renames its output files and changes its
 viewer links (`?object=`, `&variant=`), and `--edit` notes this when you do it.
 An object with a `prefix` keeps its output folder unless you change the folder
 too; `--edit` asks for it. Output you already built keeps the old names: rebuild,
-then delete the old object folder, or swap the object in a merged catalog with
-`preppy-merge-items rebuilt/ --update catalog/ --remove OLD-ID`. `preppy --prune`
-removes a renamed variant's old files.
+then delete the old object folder from your output. In a merged catalog, replace
+a renamed object with `preppy-merge-items rebuilt/ --update catalog/ --remove
+OLD-ID`; when only its folder changed, a plain `--update` is enough and removes
+the old folder. `preppy --prune` removes a renamed variant's old files (unless
+you build with `--no-hash-names`).
 
 ```shell
 preppy-config --edit -o config.json
@@ -258,38 +260,40 @@ their config order. `preppy-merge-items` sorts the merged catalog.
 ### Merging catalogs
 
 Objects built in separate runs (or on separate machines) combine into one
-servable catalog with `preppy-merge-items`. Each per-object subdirectory is
-copied into the output directory and the `index.json` catalogs are merged:
+servable catalog with `preppy-merge-items`. Each object folder is copied into
+the output folder and the `index.json` catalogs are merged:
 
 ```shell
 preppy-merge-items run1/ run2/ run3/ -o catalog/
 ```
 
-The object id is the merge key, and groups with the same title merge into one.
-Relative `manifest`/`thumb` URIs are preserved by keeping each object's
-subdirectory name. Duplicate ids across sources are an error — pass
-`--overwrite` to let the last source win, which is how a rebuilt object replaces
-its older assets in place. The whole merge is validated before anything is
-copied. Every level of the merged catalog is sorted by title in natural order
+The object ID is the merge key, and groups with the same title merge into one.
+Relative `manifest`/`thumb` URIs are preserved by keeping each object's folder
+name. Duplicate IDs across sources are an error — pass `--overwrite` to keep the
+last source's copy. Two objects can't share a folder, even one whose name
+differs only in capitalization. The whole merge is checked before anything is
+copied. `-o` replaces the output folder's `index.json`, so use `--update` to add
+to an existing catalog. Every level of the merged catalog is sorted by title in natural order
 ("P.Herc. 2" before "P.Herc. 10"); `--no-sort` keeps source order instead. An
 `index.json` from an earlier preppy release, a flat `{"objects": [...]}` list,
 is read as ungrouped objects.
 
 To add a few objects to a catalog that already exists, `--update` merges them in
 place instead of rebuilding the whole thing — only the named sources' object
-directories are replaced, and every other object is left untouched:
+folders are copied, and every other object's folder is left as it is:
 
 ```shell
 preppy-merge-items rebuilt/ new/ --update catalog/
 ```
 
 An object already in the catalog is replaced without `--overwrite` (that is what
-an update is), and moves if its group changed; duplicate ids *among the sources* are still an error. The catalog
-is rewritten in place, so `-o` is unused.
+an update is), and moves if its group changed. If its folder changed, the old
+folder is deleted. Duplicate IDs *among the sources* are still an error. The
+catalog is rewritten in place, so leave out `-o`.
 
-`--index-only` merges the listings and copies no assets, for a catalog whose
-assets live somewhere this machine cannot reach — point it at a copy of the
-remote `index.json`:
+`--index-only` merges the listings and copies or deletes no object folders, for
+a catalog whose files live somewhere this machine cannot reach — point it at a
+copy of the remote `index.json`:
 
 ```shell
 preppy-merge-items new/ --update ./catalog-index/index.json --index-only
@@ -305,10 +309,12 @@ preppy-merge-items rebuilt/ --update catalog/ --remove frag01   # replace a rena
 ```
 
 An ID that isn't in the catalog or the sources is an error, and nothing
-changes. A folder another object still uses is kept. With `--index-only`, only
-the listing changes.
+changes. So is removing an ID that one of the sources provides during an
+`--update`: leave out `--remove` to replace the object with the source's copy.
+A folder another object still uses is kept. With `--index-only`, only the
+listing changes.
 
-Passing `.json` files instead of directories runs the deprecated `items.json`
+Passing `.json` files instead of folders runs the deprecated `items.json`
 document-list merge (`--merge-duplicates`, `--sort-key`); `--update`,
 `--index-only` and `--remove` do not apply to it.
 

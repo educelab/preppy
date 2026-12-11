@@ -425,7 +425,7 @@ def main():
         try:
             manifest.group_path(object_cfg)
         except ValueError as e:
-            raise SystemExit(str(e))
+            raise SystemExit(f'error: {config_path}: {e}')
 
     num_variants = sum(len(o.get('variants') or []) for o in config)
     log.info('Loaded: %d object(s), %d variant(s)', len(config), num_variants)

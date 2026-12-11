@@ -143,7 +143,8 @@ def group_path(object_cfg: Mapping) -> GroupPath:
     if (not isinstance(path, (list, tuple)) or not path
             or not all(isinstance(t, str) and t for t in path)):
         raise ValueError(f"object {object_cfg.get('id')!r} has an invalid "
-                         f"group {group!r}: use a title or a list of titles")
+                         f"group {group!r}: use a title or a list of titles, "
+                         f"none of them empty")
     return tuple(path)
 
 
@@ -172,7 +173,8 @@ def index_leaves(tree: Sequence[Mapping],
     """Walk a catalog tree, yielding each object leaf with its group path."""
     for node in tree:
         if not isinstance(node, Mapping):
-            raise ValueError(f'catalog entry {node!r} is not an object')
+            raise ValueError(f'catalog entry {node!r} is not a group or an '
+                             f'object listing')
         if 'subitems' in node:
             title = node.get('title')
             if not isinstance(title, str) or not title:

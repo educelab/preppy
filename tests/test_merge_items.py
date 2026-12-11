@@ -87,9 +87,9 @@ def test_object_subdir_requires_a_subdirectory():
                     'OBJ/../../x/manifest.json',
                     'https://host/OBJ/manifest.json',
                     '..\\..\\x/manifest.json', 'C:foo/manifest.json'):
-        with pytest.raises(ValueError, match='per-object subdirectory'):
+        with pytest.raises(ValueError, match="isn't in an object folder"):
             merge_items.object_subdir({'object': 'O', 'manifest': outside})
-    with pytest.raises(ValueError, match='per-object subdirectory'):
+    with pytest.raises(ValueError, match="isn't in an object folder"):
         merge_items.object_subdir({'object': 'OBJ',
                                    'manifest': 'manifest.json'})
 
@@ -156,7 +156,7 @@ def test_merge_output_dirs_overwrite_takes_last_source(tmp_path):
 def test_merge_output_dirs_refuses_shared_subdir(tmp_path):
     a = make_output_dir(tmp_path / 'a', 'ONE', subdir='shared')
     b = make_output_dir(tmp_path / 'b', 'TWO', subdir='shared')
-    with pytest.raises(ValueError, match='both use subdirectory'):
+    with pytest.raises(ValueError, match='both use folder'):
         merge_items.merge_output_dirs([a, b], tmp_path / 'merged')
 
 
@@ -234,7 +234,7 @@ def test_update_still_refuses_duplicates_among_sources(tmp_path):
 def test_update_refuses_subdir_claimed_by_another_object(tmp_path):
     catalog = make_catalog(tmp_path, ['ONE'])
     other = make_output_dir(tmp_path / 'other', 'TWO', subdir='ONE')
-    with pytest.raises(ValueError, match='both use subdirectory'):
+    with pytest.raises(ValueError, match='both use folder'):
         merge_items.merge_output_dirs([other], catalog, base=catalog)
 
 
@@ -342,18 +342,23 @@ def _cli(monkeypatch, *argv):
 def test_cli_remove_without_sources(tmp_path, monkeypatch, capsys):
     catalog = make_catalog(tmp_path, ['A', 'B'])
     _cli(monkeypatch, '--update', catalog, '--remove', 'B')
-    assert 'Removed 1 object(s)' in capsys.readouterr().out
+    assert capsys.readouterr().out.startswith(
+        "Removed 1 object. The catalog in '")
     assert ids(json.loads((catalog / 'index.json').read_text())) == ['A']
 
 
 def test_cli_remove_errors(tmp_path, monkeypatch, capsys):
     catalog = make_catalog(tmp_path, ['A'])
+    (tmp_path / 'items.json').write_text('[]')
     for argv, message in (
             ((), 'or --update CATALOG with --remove'),
             (('--update', catalog), 'or --update CATALOG with --remove'),
             (('--update', catalog, '--remove', 'Z'), "can't remove 'Z'"),
             ((tmp_path / 'items.json', '--remove', 'A'),
-             '--remove only applies')):
+             '--remove only applies when merging output folders'),
+            ((catalog, tmp_path / 'buidl'), "can't find"),
+            ((tmp_path / 'items.json', '--update', catalog, '--index-only'),
+             '--update and --index-only only apply')):
         with pytest.raises(SystemExit):
             _cli(monkeypatch, *argv)
         assert message in capsys.readouterr().err
@@ -397,3 +402,47 @@ def test_failed_copy_leaves_the_old_assets(tmp_path, monkeypatch):
         merge_items.merge_output_dirs([new], catalog, base=catalog)
     assert (catalog / 'A' / 'manifest.json').is_file()
     assert sorted(p.name for p in catalog.iterdir()) == ['A', 'index.json']
+
+
+# UX review findings.
+
+def test_update_refuses_to_add_and_remove_the_same_id(tmp_path):
+    # Removing an ID a source provides would drop the rebuilt copy too.
+    catalog = make_output_dir(tmp_path / 'catalog', 'A', subdir='pa')
+    moved = make_output_dir(tmp_path / 'moved', 'A', subdir='pb')
+    with pytest.raises(ValueError, match='leave out --remove A'):
+        merge_items.merge_output_dirs([moved], catalog, base=catalog,
+                                      remove=['A'])
+    assert (catalog / 'pa').is_dir()
+
+
+def test_case_only_rename_keeps_the_new_folder(tmp_path):
+    catalog = make_catalog(tmp_path, ['frag01'])
+    new = make_output_dir(tmp_path / 'new', 'Frag01')
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog,
+                                         remove=['frag01'])
+    assert [l['manifest'] for _, l in manifest.index_leaves(tree)] == [
+        'Frag01/manifest.json']
+    assert (catalog / 'Frag01' / 'manifest.json').is_file()
+
+
+def test_folders_differing_only_in_case_collide(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'ONE', subdir='obj')
+    b = make_output_dir(tmp_path / 'b', 'TWO', subdir='OBJ')
+    with pytest.raises(ValueError, match='both use folder'):
+        merge_items.merge_output_dirs([a, b], tmp_path / 'merged')
+
+
+def test_load_index_names_a_file_that_is_not_json(tmp_path):
+    (tmp_path / 'index.json').write_text('{not json')
+    with pytest.raises(ValueError, match="can't read .*index.json.*not valid"):
+        merge_items.load_index(tmp_path)
+
+
+def test_summary_uses_plurals(tmp_path, monkeypatch, capsys):
+    a = make_output_dir(tmp_path / 'a', 'A')
+    b = make_output_dir(tmp_path / 'b', 'B')
+    _cli(monkeypatch, a, b, '-o', tmp_path / 'out')
+    out = capsys.readouterr().out
+    assert out.startswith('Merged 2 sources. The catalog in')
+    assert out.rstrip().endswith('now lists 2 objects.')

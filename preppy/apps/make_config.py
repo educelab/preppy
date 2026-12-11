@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+import textwrap
 from pathlib import Path
 from typing import (Callable, Container, Dict, List, Mapping, Optional,
                     Sequence)
@@ -31,7 +32,7 @@ examples:
   preppy-config meshes/ -o config.json --credit "(c) University of Kentucky"
   preppy-config meshes/*.obj --group-by name   # frag01_rgb.obj -> frag01 / rgb
   preppy-config new-meshes/ --append           # add to config.json
-  preppy-config PHerc0118/ --catalog-group "P.Herc. 118"
+  preppy-config PHerc0118/ --catalog-group "P.Herc. 118"   # list them under P.Herc. 118 on the website
   preppy-config --edit -o config.json          # review objects already there
 '''
 
@@ -41,7 +42,7 @@ SECTIONS = (
     ('title', 'Title and subtitle'),
     ('group', 'Catalog group and name in group'),
     ('details', 'Inventory number and description'),
-    ('provenance', 'Credit line, capture date and background color'),
+    ('provenance', 'Credit line, capture date and texture background color'),
     ('variants', 'Variant IDs and names, and which opens first'),
 )
 
@@ -63,7 +64,7 @@ class Prompter:
     """
 
     hint = (f'Press Enter to accept the value in [brackets], or type '
-            f'"{CLEAR}" to leave an optional field empty.')
+            f'"{CLEAR}" to clear an optional field.')
 
     def __init__(self, assume_yes: bool = False,
                  input_fn: Callable[[str], str] = input):
@@ -247,8 +248,8 @@ def _ask_names(prompter: Prompter, current: Mapping, *, title: str,
     """
     own = cb.format_group(current.get('group'))
     text = prompter.ask('Catalog group', own or carried.get('group'),
-                        note=f'lists objects together on the website; '
-                             f'"A {cb.GROUP_SEP} B" nests',
+                        note=f'groups objects on the website; nest with '
+                             f'"{cb.GROUP_SEP}"',
                         convert=_group_text, suggestions=known_groups)
     # Keeping an object's own group isn't entering one to carry forward.
     if not own or text != own:
@@ -263,7 +264,8 @@ def _ask_names(prompter: Prompter, current: Mapping, *, title: str,
         title if own and text == own
         else cb.propose_short_title(title, group))
     short = prompter.ask('Name in group', short_default,
-                         note='listed under the group', required=True)
+                         note="how it's listed under the group",
+                         required=True)
     return {'group': group, 'shortTitle': None if short == title else short}
 
 
@@ -332,12 +334,15 @@ def _ask_variants(prompter: Prompter, variants: List[Dict],
         suffixes[cb.name_key(suffix)] = suffix
         old = var.get('suffix')
         if folder and old and suffix != old and not prompter.assume_yes:
-            print(f"      Note: this renames the variant's\n"
+            print(f"      Note: this changes the variant's\n"
                   f'        - files: {folder}_{old}.* -> {folder}_{suffix}.*\n'
                   f'        - viewer links: &variant={old} -> '
                   f'&variant={suffix}\n'
-                  f'      Rebuild with preppy --prune to remove the old '
-                  f'files.')
+                  f'      After rebuilding, preppy --prune removes the old '
+                  f'files (unless you\n'
+                  f'      build with --no-hash-names). To update a catalog, '
+                  f'merge the rebuilt\n'
+                  f'      output into it with preppy-merge-items --update.')
         label = prompter.ask('Variant name', var.get('label'),
                              note='shown in the viewer', indent=4)
         out.append({**var, 'suffix': suffix, 'label': label, 'default': None})
@@ -358,7 +363,7 @@ def prompt_object(prompter: Prompter, proposed_id: str, members: List[Dict], *,
     entered (plus units), proposed for the next object and updated in place.
     """
     object_id = prompter.ask('Object ID', proposed_id,
-                             note='output folder and file names',
+                             note='output folder, file names and links',
                              required=True,
                              convert=_url_safe(taken_ids, 'Object ID',
                                                'by another object'))
@@ -394,7 +399,7 @@ def _ask_id(prompter: Prompter, obj: Mapping,
     if old_prefix:
         out['prefix'] = prompter.ask(
             'Output folder', old_prefix, required=True,
-            note='output folder and file names',
+            note='also used in file names',
             convert=_url_safe(taken_ids, 'Output folder', 'by another object'))
 
     old_folder, new_folder = old_prefix or old_id, out.get('prefix') or new_id
@@ -405,14 +410,32 @@ def _ask_id(prompter: Prompter, obj: Mapping,
     if new_id != old_id:
         changes.append(f'viewer links: ?object={old_id} -> ?object={new_id}')
     if changes and not prompter.assume_yes:
-        print('    Note: this renames the object\'s\n'
+        print("    Note: this changes the object's\n"
               + ''.join(f'      - {c}\n' for c in changes)
-              + '    Output you already built, and any catalog you merged it '
-                'into, keep\n    the old name. After rebuilding, swap it in a '
-                'catalog with\n'
-                f'      preppy-merge-items <build>/ --update <catalog>/ '
-                f'--remove {old_id}')
+              + _rename_steps(old_id, new_id, old_folder, new_folder))
     return out
+
+
+def _rename_steps(old_id: str, new_id: str, old_folder: str,
+                  new_folder: str) -> str:
+    """What to do after renaming an object, for its rename note."""
+    # A change of capitalization only is the same folder on macOS and
+    # Windows, so deleting the "old" one would delete the new one.
+    moved = old_folder.casefold() != new_folder.casefold()
+    steps = 'After rebuilding, '
+    if moved:
+        steps += f'delete {old_folder}/ from your output, and '
+    command = 'preppy-merge-items <rebuilt output>/ --update <catalog>/'
+    if new_id != old_id:
+        steps += 'replace the object in a catalog with:'
+        command += f' --remove {old_id}'
+    else:
+        steps += 'update a catalog with:'
+    text = ('Output you already built, and any catalog you merged it into, '
+            'still use the old name. ' + steps)
+    return (textwrap.fill(text, 76, initial_indent='    ',
+                          subsequent_indent='    ')
+            + f'\n      {command}')
 
 
 def review_object(prompter: Prompter, obj: Mapping,
@@ -459,9 +482,9 @@ in the config file.''',
                         help='OBJ files, or folders to search for OBJ files '
                              '(optional with --edit)')
     parser.add_argument('-o', '--output', default='config.json', metavar='FILE',
-                        help='Config file to write. Stops if it exists, unless '
-                             'you add --append, --edit or --force (default: '
-                             'config.json)')
+                        help='Config file to write, or to change with --edit. '
+                             'Stops if it exists, unless you add --append or '
+                             '--force (default: config.json)')
     parser.add_argument('--data-root', default=None, metavar='DIR',
                         help='Folder you will pass to preppy --data-root; OBJ '
                              'paths are written relative to it (default: the '
@@ -490,8 +513,10 @@ in the config file.''',
 
     defaults = parser.add_argument_group(
         'object details',
-        'Proposed answers for the first object; each answer you give is then\n'
-        'proposed for the next one. --units is set for every object.')
+        'Proposed answers for the first new object; each answer you give is\n'
+        'then proposed for the next one. --units is set for every object.\n'
+        'With --edit, objects already in the config are offered their own\n'
+        'values instead; --catalog-group is offered to those without a group.')
     defaults.add_argument('--catalog-group', metavar='TITLE',
                           help='Group objects are listed under on the website, '
                                'e.g. "P.Herc. 118"; nest groups with ">", e.g. '
@@ -598,7 +623,7 @@ def _review(config: List[Dict], prompter: Prompter, *, carried: Dict,
     if not picked:
         return
     sections = [SECTIONS[i][0] for i in prompter.choose_many(
-        'Fields to ask about', [label for _, label in SECTIONS])]
+        'Fields to review', [label for _, label in SECTIONS])]
     if not sections and not units:
         return
     for n, i in enumerate(picked, 1):

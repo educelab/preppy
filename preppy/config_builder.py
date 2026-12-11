@@ -260,10 +260,11 @@ def validate_config(config) -> List[str]:
             group_path(obj)
         except ValueError:
             errors.append(f'{where}: "group" must be a title or a list of '
-                          f'titles')
+                          f'titles, none of them empty')
         if 'shortTitle' in obj and (not isinstance(obj['shortTitle'], str)
                                     or not obj['shortTitle']):
-            errors.append(f'{where}: "shortTitle" must be non-empty text')
+            errors.append(f'{where}: "shortTitle" must be non-empty text; '
+                          f'leave it out to list the object by its title')
         errors += _check_fill(where, obj)
 
         prefix = object_prefix(obj)
@@ -353,8 +354,9 @@ def parse_group(text: Optional[str]):
         return None
     path = [t.strip() for t in text.split(GROUP_SEP)]
     if not all(path):
-        raise ValueError(f'Each group needs a title, e.g. "Collection '
-                         f'{GROUP_SEP} P.Herc. 118".')
+        raise ValueError(f'Each group needs a title on both sides of '
+                         f'"{GROUP_SEP}", e.g. "Collection {GROUP_SEP} '
+                         f'P.Herc. 118".')
     return path[0] if len(path) == 1 else path
 
 
