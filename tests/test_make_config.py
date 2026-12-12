@@ -1,8 +1,7 @@
 """Tests for ``preppy-config``: file grouping, OBJ checks, validation, and the
-prompt flow (driven by scripted answers, so no terminal is needed)."""
+menu (driven by scripted answers, so no terminal is needed)."""
 
 import json
-from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -22,25 +21,6 @@ def _mesh(path: Path, texture: bool = True) -> Path:
         path.with_suffix('.png').write_bytes(b'png')
     path.write_text(f'mtllib {mtl.name}\nv 0 0 0\n')
     return path
-
-
-def _args(inputs, tmp_path, **over):
-    defaults = dict(inputs=[str(i) for i in inputs],
-                    output=str(tmp_path / 'config.json'),
-                    data_root=str(tmp_path), group_by='folder', separator='_',
-                    yes=True, append=False, force=False, edit=False,
-                    catalog_group=None, credit=None, date=None,
-                    nodata_fill=None, units=None)
-    return Namespace(**{**defaults, **over})
-
-
-def _scripted(answers):
-    it = iter(answers)
-    return make_config.Prompter(input_fn=lambda _prompt: next(it))
-
-
-def _yes():
-    return make_config.Prompter(assume_yes=True)
 
 
 def test_slugify():
@@ -133,72 +113,6 @@ def test_validate_config_checks_catalog_group_fields():
     assert '"shortTitle" must be non-empty text' in errors
 
 
-def test_run_with_yes_builds_valid_config(tmp_path):
-    _mesh(tmp_path / 'frag01' / 'frag01_rgb.obj')
-    _mesh(tmp_path / 'frag01' / 'frag01_ir.obj')
-    args = _args([tmp_path], tmp_path, credit='(c) UK', nodata_fill='ff7f00')
-    config = make_config.run(args, _yes())
-    assert config == [{
-        'id': 'frag01', 'title': 'frag01', 'credit': '(c) UK',
-        'nodataFill': '#FF7F00',
-        'variants': [
-            {'suffix': 'ir', 'obj': 'frag01/frag01_ir.obj', 'default': True},
-            {'suffix': 'rgb', 'obj': 'frag01/frag01_rgb.obj'}]}]
-
-
-def test_run_interactive_answers(tmp_path, capsys):
-    _mesh(tmp_path / 'frag01' / 'frag01_ir.obj')
-    _mesh(tmp_path / 'frag01' / 'frag01_rgb.obj')
-    answers = [
-        'bad id', 'Frag01',          # id: rejected, then accepted
-        'Fragment 1', '', '',        # title, subtitle, catalog group (skip)
-        'INV-1', '',                 # inventory, description (skip)
-        '', '2026-01-01', 'nope', '-',  # credit default, date, bad color, clear
-        '', 'IR',                    # variant 1: suffix default, label
-        'color', 'Color',            # variant 2: suffix, label
-        '3', '2',                    # default: out of range, then 2
-    ]
-    args = _args([tmp_path], tmp_path, yes=False, credit='(c) UK',
-                 nodata_fill='#FF7F00')
-    config = make_config.run(args, _scripted(answers))
-    assert config == [{
-        'id': 'Frag01', 'title': 'Fragment 1', 'inventory': 'INV-1',
-        'credit': '(c) UK', 'date': '2026-01-01',
-        'variants': [
-            {'suffix': 'ir', 'label': 'IR', 'obj': 'frag01/frag01_ir.obj'},
-            {'suffix': 'color', 'label': 'Color',
-             'obj': 'frag01/frag01_rgb.obj', 'default': True}]}]
-    out = capsys.readouterr().out
-    assert 'can only use letters' in out
-    assert 'hex color' in out
-    assert 'number from 1 to 2' in out
-
-
-def test_run_refuses_existing_output_without_flag(tmp_path):
-    _mesh(tmp_path / 'a' / 'm.obj')
-    (tmp_path / 'config.json').write_text('[]')
-    with pytest.raises(SystemExit, match='already exists'):
-        make_config.run(_args([tmp_path / 'a'], tmp_path),
-                        _yes())
-
-
-def test_run_append_avoids_existing_ids(tmp_path):
-    _mesh(tmp_path / 'a' / 'm.obj')
-    existing = [{'id': 'a', 'title': 'A',
-                 'variants': [{'suffix': 's', 'obj': 'x.obj'}]}]
-    (tmp_path / 'config.json').write_text(json.dumps(existing))
-    config = make_config.run(_args([tmp_path / 'a'], tmp_path, append=True),
-                             _yes())
-    assert [o['id'] for o in config] == ['a', 'a-2']
-
-
-def test_run_warns_about_broken_material_chain(tmp_path, capsys):
-    _mesh(tmp_path / 'a' / 'm.obj', texture=False)
-    make_config.run(_args([tmp_path / 'a'], tmp_path),
-                    _yes())
-    assert 'texture not found' in capsys.readouterr().err
-
-
 def test_expand_inputs_rejects_missing_and_non_obj(tmp_path):
     mtl = tmp_path / 'a.mtl'
     mtl.write_text('')
@@ -206,13 +120,6 @@ def test_expand_inputs_rejects_missing_and_non_obj(tmp_path):
         cb.expand_inputs([tmp_path / 'nothing', mtl])
     assert 'nothing: no such file or folder' in str(e.value)
     assert 'a.mtl: not an OBJ file' in str(e.value)
-
-
-def test_run_stops_on_missing_input(tmp_path):
-    with pytest.raises(SystemExit, match='no such file or folder'):
-        make_config.run(_args([tmp_path / 'nothing'], tmp_path),
-                        _yes())
-    assert not (tmp_path / 'config.json').exists()
 
 
 def test_ids_differing_only_in_case_collide(tmp_path):
@@ -228,21 +135,6 @@ def test_ids_differing_only_in_case_collide(tmp_path):
     assert 'output folder "a" is already used by object 1 ("A")' in errors
 
 
-def test_prompt_rejects_case_only_variant_id(tmp_path, capsys):
-    _mesh(tmp_path / 'f' / 'f_ir.obj')
-    _mesh(tmp_path / 'f' / 'f_rgb.obj')
-    answers = ['', '', '', '', '', '', '', '', '',  # object fields: defaults
-               '', '',                       # variant 1: ir, no name
-               'IR', 'rgb', '',              # variant 2: case clash, then rgb
-               '']                           # default variant
-    config = make_config.run(_args([tmp_path], tmp_path, yes=False),
-                             _scripted(answers))
-    assert [v['suffix'] for v in config[0]['variants']] == ['ir', 'rgb']
-    assert 'only in capitalization' in capsys.readouterr().out
-
-
-# Regression tests for PR #7 review findings.
-
 def test_validate_survives_missing_suffix_before_a_valid_one():
     cfg = [{'id': 'A', 'title': 'T', 'variants': [
         {'obj': 'a.obj'}, {'suffix': 'ir', 'obj': 'b.obj'}]}]
@@ -257,17 +149,6 @@ def test_validate_rejects_duplicate_object_ids():
                for e in cb.validate_config(cfg))
 
 
-def test_append_steps_around_existing_prefix(tmp_path):
-    _mesh(tmp_path / 'frag01' / 'm.obj')
-    existing = [{'id': 'A1', 'prefix': 'frag01', 'title': 'A',
-                 'variants': [{'suffix': 's', 'obj': 'x.obj'}]}]
-    (tmp_path / 'config.json').write_text(json.dumps(existing))
-    config = make_config.run(_args([tmp_path / 'frag01'], tmp_path,
-                                   append=True),
-                             _yes())
-    assert [o['id'] for o in config] == ['A1', 'frag01-2']
-
-
 def test_group_by_folder_keeps_same_named_folders_apart(tmp_path):
     objs = [tmp_path / 'fragA' / 'textured' / 'mesh.obj',
             tmp_path / 'fragB' / 'textured' / 'mesh.obj',
@@ -275,25 +156,6 @@ def test_group_by_folder_keeps_same_named_folders_apart(tmp_path):
     groups = cb.group_objs(objs, 'folder')
     assert list(groups) == ['textured', 'textured-2', 'frag-01', 'frag-01-2']
     assert all(len(m) == 1 for m in groups.values())
-
-
-def test_config_round_trips_non_ascii_as_utf8(tmp_path, monkeypatch):
-    _mesh(tmp_path / 'a' / 'm.obj')
-    out = tmp_path / 'config.json'
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr('sys.argv', ['preppy-config', 'a', '-o', str(out),
-                                     '--yes', '--credit', 'Ἀθῆναι'])
-    assert make_config.main() == 0
-    assert json.loads(out.read_bytes().decode('utf-8'))[0]['credit'] == 'Ἀθῆναι'
-
-
-def test_run_stops_before_prompting_when_output_folder_missing(tmp_path):
-    _mesh(tmp_path / 'a' / 'm.obj')
-    args = _args([tmp_path / 'a'], tmp_path, yes=False,
-                 output=str(tmp_path / 'nope' / 'config.json'))
-    prompter = make_config.Prompter(input_fn=lambda _p: pytest.fail('asked'))
-    with pytest.raises(SystemExit, match="doesn't exist"):
-        make_config.run(args, prompter)
 
 
 def test_expand_inputs_skips_hidden_files_and_obj_folders(tmp_path):
@@ -310,17 +172,6 @@ def test_check_obj_reports_undecodable_mtllib(tmp_path):
     assert "can't read" in cb.check_obj(obj)[0]
 
 
-def test_clear_at_required_prompt_reasks_and_dot_ids_rejected(capsys):
-    value = _scripted(['-', '..', 'ok']).ask(
-        'Object ID', None, required=True,
-        convert=make_config._url_safe({}, 'Object ID', ''))
-    assert value == 'ok'
-    out = capsys.readouterr().out
-    assert 'Object ID is required.' in out
-    assert "can't be only dots" in out
-    assert not cb.is_url_safe('..') and cb.slugify('..') == 'item'
-
-
 def test_validate_checks_nodata_fill():
     cfg = [{'id': 'A', 'title': 'T', 'nodataFill': 'orange', 'variants': [
         {'suffix': 's', 'obj': 'a.obj', 'nodataFill': None},
@@ -328,8 +179,6 @@ def test_validate_checks_nodata_fill():
     errors = cb.validate_config(cfg)
     assert len(errors) == 1 and '"nodataFill" must be a hex color' in errors[0]
 
-
-# Catalog groups, --edit, and the terminal prompts.
 
 def test_group_text_helpers():
     assert cb.parse_group('P.Herc. 118') == 'P.Herc. 118'
@@ -366,226 +215,6 @@ def test_parse_picks():
             make_config._parse_picks(bad, 4)
 
 
-def test_run_asks_for_group_and_carries_it_forward(tmp_path):
-    _mesh(tmp_path / 'c1' / 'c1.obj')
-    _mesh(tmp_path / 'c2' / 'c2.obj')
-    answers = [
-        '', 'P.Herc. 118, Cr. 1', '',  # id, title, subtitle
-        'Coll > ', 'P.Herc. 118',      # group: empty level refused, then set
-        '',                            # name in group: proposed "Cr. 1"
-        '', '', '', '', '',            # inventory .. color
-        '', '',                        # variant ID, name
-        '', 'P.Herc. 118, Cr. 2', '',  # object 2: id, title, subtitle
-        '', '',                        # group carried forward, name proposed
-        '', '', '', '', '', '', '',
-    ]
-    config = make_config.run(_args([tmp_path], tmp_path, yes=False),
-                             _scripted(answers))
-    assert [(o['group'], o['shortTitle']) for o in config] == [
-        ('P.Herc. 118', 'Cr. 1'), ('P.Herc. 118', 'Cr. 2')]
-    assert list(config[0]) == ['id', 'title', 'group', 'shortTitle',
-                               'variants']
-
-
-def test_run_catalog_group_default_with_yes(tmp_path):
-    _mesh(tmp_path / 'c1' / 'c1.obj')
-    config = make_config.run(
-        _args([tmp_path], tmp_path, catalog_group='Coll > P.Herc. 118'),
-        _yes())
-    # The title (the id) doesn't start with the group, so no shortTitle.
-    assert config[0]['group'] == ['Coll', 'P.Herc. 118']
-    assert 'shortTitle' not in config[0]
-
-
-def _existing(tmp_path, objects):
-    (tmp_path / 'config.json').write_text(json.dumps(objects))
-
-
-def test_edit_reviews_picked_objects_and_fields(tmp_path):
-    var = {'suffix': 'rgb', 'obj': 'a/rgb.obj', 'default': True,
-           'method': 'RTI'}
-    _existing(tmp_path, [
-        {'id': 'A', 'prefix': 'pa', 'title': 'P.Herc. 1, Cr. 1',
-         'credit': 'C', 'variants': [var]},
-        {'id': 'B', 'title': 'P.Herc. 1, Cr. 2', 'variants': [var]}])
-    answers = ['all',        # objects to review
-               '3',          # fields: catalog group only
-               'P.Herc. 1', '',   # A: group, name in group (proposed)
-               '', '']            # B: group carried forward, name proposed
-    config = make_config.run(_args([], tmp_path, yes=False, edit=True),
-                             _scripted(answers))
-    assert config[0] == {'id': 'A', 'prefix': 'pa',
-                         'title': 'P.Herc. 1, Cr. 1', 'group': 'P.Herc. 1',
-                         'shortTitle': 'Cr. 1', 'credit': 'C',
-                         'variants': [var]}
-    assert (config[1]['group'], config[1]['shortTitle']) == ('P.Herc. 1',
-                                                             'Cr. 2')
-
-
-def test_edit_keeps_values_and_variant_fields_on_enter(tmp_path):
-    var = {'suffix': 'rgb', 'label': 'RGB', 'obj': 'a/rgb.obj',
-           'default': True, 'method': 'RTI'}
-    obj = {'id': 'A', 'title': 'T', 'subtitle': 'S', 'group': ['G', 'H'],
-           'shortTitle': 'Short', 'inventory': 'I', 'credit': 'C',
-           'variants': [var]}
-    _existing(tmp_path, [obj])
-    answers = ['1', 'all'] + [''] * 20
-    config = make_config.run(_args([], tmp_path, yes=False, edit=True),
-                             _scripted(answers))
-    assert config == [obj]
-
-
-def test_edit_with_yes_groups_only_ungrouped_objects(tmp_path):
-    var = {'suffix': 'rgb', 'obj': 'a.obj'}
-    _existing(tmp_path, [
-        {'id': 'A', 'title': 'A', 'variants': [var]},
-        {'id': 'B', 'title': 'B', 'group': 'Kept', 'variants': [var]}])
-    config = make_config.run(
-        _args([], tmp_path, edit=True, catalog_group='New'), _yes())
-    assert [o['group'] for o in config] == ['New', 'Kept']
-
-
-def test_edit_then_add_new_objects(tmp_path):
-    _existing(tmp_path, [{'id': 'A', 'title': 'A',
-                          'variants': [{'suffix': 's', 'obj': 'x.obj'}]}])
-    _mesh(tmp_path / 'b' / 'm.obj')
-    config = make_config.run(_args([tmp_path / 'b'], tmp_path, edit=True),
-                             _yes())
-    assert [o['id'] for o in config] == ['A', 'b']
-
-
-def test_edit_needs_an_existing_config(tmp_path):
-    with pytest.raises(SystemExit, match='nothing to edit'):
-        make_config.run(_args([], tmp_path, edit=True), _yes())
-    with pytest.raises(SystemExit, match='or --edit'):
-        make_config.run(_args([], tmp_path), _yes())
-
-
-class _FakeQuestion:
-    def __init__(self, answer):
-        self.answer = answer
-
-    def unsafe_ask(self):
-        return self.answer
-
-
-class _FakeQuestionary:
-    """Records each questionary call and answers from a script."""
-
-    def __init__(self, answers):
-        self.answers = iter(answers)
-        self.calls = []
-
-    def Choice(self, title, value=None, checked=False):
-        return (title, value, checked)
-
-    def _question(self, kind, *args, **kwargs):
-        self.calls.append((kind, args, kwargs))
-        return _FakeQuestion(next(self.answers))
-
-    def text(self, *args, **kwargs):
-        return self._question('text', *args, **kwargs)
-
-    def autocomplete(self, *args, **kwargs):
-        return self._question('autocomplete', *args, **kwargs)
-
-    def select(self, *args, **kwargs):
-        return self._question('select', *args, **kwargs)
-
-    def checkbox(self, *args, **kwargs):
-        return self._question('checkbox', *args, **kwargs)
-
-
-def test_terminal_prompter_uses_questionary_widgets(tmp_path):
-    pytest.importorskip('questionary')
-    prompter = make_config.TerminalPrompter()
-    fake = prompter.q = _FakeQuestionary(['edited', '', 'G', 1, [0]])
-
-    assert prompter.ask('Title', 'proposed', required=True) == 'edited'
-    assert prompter.ask('Subtitle', 'proposed') is None  # deleted: cleared
-    assert prompter.ask('Catalog group', suggestions=['G']) == 'G'
-    assert prompter.choose('Opens first', ['a', 'b']) == 1
-    assert prompter.choose_many('Objects', ['a', 'b']) == [0]
-
-    kinds = [kind for kind, _, _ in fake.calls]
-    assert kinds == ['text', 'text', 'autocomplete', 'select', 'checkbox']
-    assert fake.calls[0][2]['default'] == 'proposed'  # pre-filled, editable
-    assert fake.calls[2][1][1] == ['G']               # completion choices
-
-
-def test_make_prompter_plain_when_not_a_terminal(monkeypatch):
-    monkeypatch.setattr('sys.stdin.isatty', lambda: False, raising=False)
-    assert type(make_config.make_prompter(False)) is make_config.Prompter
-    assert make_config.make_prompter(True).assume_yes
-
-
-def test_edit_renames_an_object_and_notes_what_changes(tmp_path, capsys):
-    var = {'suffix': 'ir', 'obj': 'a/ir.obj', 'default': True}
-    _existing(tmp_path, [{'id': 'frag01', 'title': 'F', 'variants': [var]},
-                         {'id': 'B', 'title': 'B', 'variants': [var]}])
-    answers = ['1', '1, 6',            # object 1; ID and variants
-               'B', 'b', 'fragment-01',  # taken, case clash, then accepted
-               'IR', 'infrared', '']   # variant: renamed, name
-    config = make_config.run(_args([], tmp_path, yes=False, edit=True),
-                             _scripted(answers))
-    assert config[0]['id'] == 'fragment-01'
-    assert config[0]['variants'] == [{'suffix': 'IR', 'label': 'infrared',
-                                      'obj': 'a/ir.obj', 'default': True}]
-    out = capsys.readouterr().out
-    assert 'already used by another object' in out
-    assert 'only in capitalization' in out
-    assert 'frag01/ -> fragment-01/' in out
-    assert '?object=frag01 -> ?object=fragment-01' in out
-    assert '--remove frag01' in out
-    assert 'fragment-01_ir.* -> fragment-01_IR.*' in out
-    assert '&variant=ir -> &variant=IR' in out
-
-
-def test_edit_rename_with_prefix_asks_for_the_folder(tmp_path, capsys):
-    var = {'suffix': 'ir', 'obj': 'a.obj'}
-    _existing(tmp_path, [{'id': 'A', 'prefix': 'pa', 'title': 'A',
-                          'variants': [var]},
-                         {'id': 'B', 'title': 'B', 'variants': [var]}])
-    answers = ['1', '1',
-               'A2',          # new ID; the folder is set by prefix
-               'B', 'pa2']    # folder: B's is taken, then accepted
-    config = make_config.run(_args([], tmp_path, yes=False, edit=True),
-                             _scripted(answers))
-    assert (config[0]['id'], config[0]['prefix']) == ('A2', 'pa2')
-    out = capsys.readouterr().out
-    assert 'pa/ -> pa2/' in out and '?object=A -> ?object=A2' in out
-
-
-def test_edit_keeping_the_id_prints_no_note(tmp_path, capsys):
-    _existing(tmp_path, [{'id': 'A', 'title': 'A',
-                          'variants': [{'suffix': 'ir', 'obj': 'a.obj'}]}])
-    make_config.run(_args([], tmp_path, yes=False, edit=True),
-                    _scripted(['1', '1', '']))
-    assert 'Note:' not in capsys.readouterr().out
-
-
-# Regression tests for the PR #4 code review findings.
-
-def test_edit_yes_catalog_group_is_not_replaced_by_a_kept_group(tmp_path):
-    var = {'suffix': 'rgb', 'obj': 'a.obj'}
-    _existing(tmp_path, [
-        {'id': 'A', 'title': 'A', 'group': 'X', 'variants': [var]},
-        {'id': 'B', 'title': 'B', 'variants': [var]}])
-    config = make_config.run(
-        _args([], tmp_path, edit=True, catalog_group='P.Herc. 118'), _yes())
-    assert [o['group'] for o in config] == ['X', 'P.Herc. 118']
-
-
-def test_edit_keeps_the_listing_name_of_a_grouped_object(tmp_path):
-    obj = {'id': 'A', 'title': 'X, Cr. 1', 'group': 'X',
-           'variants': [{'suffix': 'rgb', 'obj': 'a.obj'}]}
-    _existing(tmp_path, [obj])
-    config = make_config.run(_args([], tmp_path, edit=True), _yes())
-    assert 'shortTitle' not in config[0]
-
-
-# UX review findings: the rename note's next steps.
-
 def test_rename_steps_match_what_changed():
     steps = make_config._rename_steps
     folder_only = steps('A', 'A', 'pa', 'pb')
@@ -597,3 +226,222 @@ def test_rename_steps_match_what_changed():
 
     case_only = steps('frag01', 'Frag01', 'frag01', 'Frag01')
     assert 'delete' not in case_only and '--remove frag01' in case_only
+
+
+# --- The menu --------------------------------------------------------------
+
+def _ui(answers):
+    """A LineUI answering from ``answers``; running out of them fails."""
+    feed = iter(answers)
+    return make_config.LineUI(input_fn=lambda _prompt: next(feed))
+
+
+def _run(tmp_path, args, answers=(), config=None):
+    """Run preppy-config in ``tmp_path`` and return (exit code, saved config)."""
+    out = tmp_path / 'config.json'
+    if config is not None:
+        out.write_text(json.dumps(config))
+    code = make_config.main([*map(str, args), '-o', str(out),
+                             '--data-root', str(tmp_path)], _ui(answers))
+    return code, (json.loads(out.read_text()) if out.exists() else None)
+
+
+def _two_objects(tmp_path):
+    for name in ('frag01', 'frag02'):
+        for v in ('rgb', 'ir'):
+            _mesh(tmp_path / name / f'{name}_{v}.obj')
+    return [tmp_path / 'frag01', tmp_path / 'frag02']
+
+
+def test_yes_adds_proposed_objects_and_saves(tmp_path, capsys):
+    code, config = _run(tmp_path, [*_two_objects(tmp_path), '--yes',
+                                   '--catalog-group', 'P.Herc. 118',
+                                   '--credit', 'UK'])
+    assert code == 0 and cb.validate_config(config) == []
+    assert [o['id'] for o in config] == ['frag01', 'frag02']
+    assert config[0]['group'] == 'P.Herc. 118' and config[0]['credit'] == 'UK'
+    assert config[0]['variants'][0]['default'] is True
+    assert 'preppy -i' in capsys.readouterr().out
+
+
+def test_menu_edits_fields_and_variants_then_saves(tmp_path):
+    answers = ['e', '1',
+               '3', 'Fragment 1',       # title
+               '5', 'P.Herc. 118',      # group
+               '6', '',                 # name in group: accept the proposal
+               'v', '2', 'infrared', 'Infrared', 'd', '2', 'b',
+               'a', 's']
+    code, config = _run(tmp_path, _two_objects(tmp_path), answers)
+    obj = config[0]
+    assert code == 0
+    assert obj['title'] == 'Fragment 1' and obj['group'] == 'P.Herc. 118'
+    assert 'shortTitle' not in obj       # proposal equals the title
+    assert obj['variants'][1] == {'suffix': 'infrared', 'label': 'Infrared',
+                                  'obj': 'frag01/frag01_rgb.obj',
+                                  'default': True}
+    assert 'default' not in obj['variants'][0]
+
+
+def test_cancel_discards_an_objects_edits(tmp_path):
+    answers = ['e', '1', '3', 'Changed', 'c', 's']
+    _, config = _run(tmp_path, _two_objects(tmp_path), answers)
+    assert config[0]['title'] == 'frag01'
+
+
+def test_group_puts_several_objects_in_a_group(tmp_path):
+    config = [cb.build_object(i, f'P.Herc. 118, Cr. {n}',
+                              [cb.build_variant('rgb', f'{i}.obj',
+                                                default=True)])
+              for n, i in ((1, 'cr1'), (2, 'cr2'))]
+    _, config = _run(tmp_path, [], ['g', 'all', 'P.Herc. 118', 's'], config)
+    assert [o['group'] for o in config] == ['P.Herc. 118'] * 2
+    assert [o['shortTitle'] for o in config] == ['Cr. 1', 'Cr. 2']
+
+
+def test_remove_and_add_from_the_menu(tmp_path):
+    a, b = _two_objects(tmp_path)
+    answers = ['r', '1', 'y', 'a', str(b), 's']
+    _, config = _run(tmp_path, [a], answers)
+    assert [o['id'] for o in config] == ['frag02']
+
+
+def test_existing_config_opens_and_new_ids_avoid_it(tmp_path):
+    a, _ = _two_objects(tmp_path)
+    existing = [cb.build_object('frag01', 'Kept', [cb.build_variant(
+        'rgb', 'x.obj', default=True)], prefix='frag01')]
+    _, config = _run(tmp_path, [a, '--yes'], config=existing)
+    assert [o['id'] for o in config] == ['frag01', 'frag01-2']
+    assert config[0]['title'] == 'Kept'
+
+
+def test_quit_asks_before_dropping_changes(tmp_path):
+    code, config = _run(tmp_path, _two_objects(tmp_path), ['q', 'n', 'q', 'y'])
+    assert code == 0 and config is None
+
+
+def test_invalid_answers_are_asked_again(tmp_path, capsys):
+    answers = ['x', 'e', '9', '1', '1', '..', 'frag02', 'Frag-1', 'a', 's']
+    _, config = _run(tmp_path, _two_objects(tmp_path), answers)
+    out = capsys.readouterr().out
+    assert 'Type one of the letters' in out
+    assert 'Enter a number from 1 to 2' in out
+    assert "can't be only dots" in out and 'already used' in out
+    assert config[0]['id'] == 'Frag-1'
+
+
+def test_accept_refuses_an_invalid_object(tmp_path, capsys):
+    config = [{'id': 'a', 'title': 'A', 'nodataFill': 'orange',
+               'variants': [{'suffix': 'rgb', 'obj': 'a.obj'}]}]
+    _, saved = _run(tmp_path, [], ['e', '1', 'a', '11', '#ff7f00', 'a', 's'],
+                    config)
+    assert 'Fix these first' in capsys.readouterr().out
+    assert saved[0]['nodataFill'] == '#FF7F00'
+
+
+def test_renaming_a_loaded_object_notes_what_changes(tmp_path, capsys):
+    config = [cb.build_object('frag01', 'F', [cb.build_variant(
+        'rgb', 'x.obj', default=True)])]
+    _, saved = _run(tmp_path, [], ['e', '1', '1', 'frag1', 'a', 's'], config)
+    out = capsys.readouterr().out
+    assert 'frag01/ -> frag1/' in out and '?object=frag1' in out
+    assert '--remove frag01' in out and saved[0]['id'] == 'frag1'
+
+
+def test_new_objects_get_no_rename_note(tmp_path, capsys):
+    _run(tmp_path, _two_objects(tmp_path), ['e', '1', '1', 'f1', 'a', 's'])
+    assert 'Note: this changes' not in capsys.readouterr().out
+
+
+def test_output_folder_same_as_id_is_left_out(tmp_path):
+    config = [cb.build_object('a', 'A', [cb.build_variant(
+        'rgb', 'x.obj', default=True)], prefix='old')]
+    _, saved = _run(tmp_path, [], ['e', '1', '2', 'a', 'a', 's'], config)
+    assert 'prefix' not in saved[0]
+
+
+def test_unreadable_config_stops_with_a_message(tmp_path):
+    (tmp_path / 'config.json').write_text('{"not": "a list"}')
+    with pytest.raises(SystemExit, match='list of objects'):
+        make_config.main(['-o', str(tmp_path / 'config.json')], _ui([]))
+
+
+def test_missing_output_folder_stops_before_the_menu(tmp_path):
+    with pytest.raises(SystemExit, match="doesn't exist"):
+        make_config.main(['-o', str(tmp_path / 'no' / 'c.json')], _ui([]))
+
+
+def test_missing_input_stops(tmp_path):
+    with pytest.raises(SystemExit, match="can't use these inputs"):
+        make_config.main([str(tmp_path / 'nothing'), '-o',
+                          str(tmp_path / 'c.json')], _ui([]))
+
+
+def test_config_round_trips_non_ascii_as_utf8(tmp_path):
+    config = [cb.build_object('a', 'Ercolano — Papiro', [cb.build_variant(
+        'rgb', 'x.obj', default=True)])]
+    _, saved = _run(tmp_path, [], ['s'], config)
+    assert saved[0]['title'] == 'Ercolano — Papiro'
+
+
+def test_make_ui_is_plain_when_not_a_terminal(monkeypatch):
+    monkeypatch.setattr('sys.stdin.isatty', lambda: False)
+    assert type(make_config.make_ui()) is make_config.LineUI
+
+
+def test_terminal_ui_prefills_and_picks_with_checkboxes():
+    pt = pytest.importorskip('prompt_toolkit')
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    ui = make_config.TerminalUI()
+    with create_pipe_input() as pipe, pt.application.create_app_session(
+            input=pipe, output=DummyOutput()):
+        pipe.send_text('\x7f\x7f2\r')  # edit the pre-filled "frag01"
+        assert ui.ask('ID', 'frag01') == 'frag2'
+        pipe.send_text(' \x1b[B\x1b[B \r')  # tick the first and third
+        assert ui.pick_many('Pick', ['a', 'b', 'c']) == [0, 2]
+
+
+def _grouped_config():
+    """Two grouped objects after an ungrouped one, so the menu's tree order
+    differs from file order."""
+    def obj(i, group=None, short=None):
+        return cb.build_object(i, i.upper(), [cb.build_variant(
+            'rgb', f'{i}.obj', default=True)], group=group, shortTitle=short)
+    return [obj('b', ['Naples', 'P.Herc. 118'], 'Cr. 1'), obj('loose'),
+            obj('c', ['Naples', 'P.Herc. 118'], 'Cr. 2'), obj('d', 'Naples')]
+
+
+def test_menu_lists_objects_as_a_tree(tmp_path, capsys):
+    _run(tmp_path, [], ['q'], _grouped_config())
+    out = capsys.readouterr().out
+    tree = out[out.index('Naples'):].splitlines()
+    # Siblings start in the same column: d with P.Herc. 118, loose with Naples.
+    assert [line.split('  (')[0].rstrip() for line in tree] == [
+        'Naples',
+        '       P.Herc. 118',
+        '  1)     b  Cr. 1',
+        '  2)     c  Cr. 2',
+        '  3)   d    D',
+        '  4) loose  LOOSE']
+
+
+def test_menu_numbers_follow_the_tree(tmp_path):
+    # 2 is "c" in the tree (third in the file); 4 is "loose" (second).
+    answers = ['e', '2', '3', 'Changed', 'a', 'r', '4', 'y', 's']
+    _, saved = _run(tmp_path, [], answers, _grouped_config())
+    assert [o['id'] for o in saved] == ['b', 'c', 'd']
+    assert saved[1]['title'] == 'Changed'
+
+
+def test_empty_answers_back_out_of_menu_actions(tmp_path):
+    answers = ['e', '', 'g', '', 'r', '', 'q']
+    code, saved = _run(tmp_path, [], answers, _grouped_config())
+    assert code == 0 and saved == _grouped_config()
+
+
+def test_invalid_group_is_listed_ungrouped_with_a_hint(tmp_path, capsys):
+    config = _grouped_config()
+    config[3]['group'] = ['Naples', '']
+    _run(tmp_path, [], ['q'], config)
+    assert 'D (invalid group: fix it with E)' in capsys.readouterr().out

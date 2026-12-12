@@ -387,3 +387,22 @@ def build_object(object_id: str, title: str, variants: List[Dict],
             if k in OBJECT_KEY_ORDER and v}
     return ordered_object({'id': object_id, 'title': title, **keep,
                            'variants': variants})
+
+
+def propose_object(proposed_id: str, members: List[Dict], *, data_root: Path,
+                   defaults: Optional[Mapping] = None) -> Dict:
+    """A new object built from proposed values alone: its ID as the title,
+    each OBJ a variant (the first opens first), and ``defaults`` (group,
+    credit, date, nodataFill, units) for the rest."""
+    defaults = defaults or {}
+    group = parse_group(defaults.get('group'))
+    variants = [build_variant(m['suffix'],
+                              config_obj_path(m['path'], data_root),
+                              default=(i == 0))
+                for i, m in enumerate(members)]
+    short = propose_short_title(proposed_id, group) if group else None
+    return build_object(
+        proposed_id, proposed_id, variants, group=group,
+        shortTitle=None if short == proposed_id else short,
+        **{k: defaults.get(k) for k in ('credit', 'date', 'nodataFill',
+                                        'units')})

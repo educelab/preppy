@@ -47,99 +47,93 @@ pipeline still runs — thumbnails fall back to a texture crop.
 
 ## Creating a config
 
-`preppy-config` writes the input config for you. Give it your OBJ files, or the
-folders that hold them. It groups the files into objects, proposes an ID for
-each object and variant, then asks for titles and other details:
+`preppy-config` writes and edits the input config for you, from a menu. Give it
+your OBJ files, or the folders that hold them. It groups the files into objects
+(by default one object per folder, each OBJ file a variant such as RGB or IR),
+proposes an ID, title and variant IDs for each, and opens the menu:
 
 ```shell
 preppy-config meshes/ -o config.json --credit "(c) University of Kentucky"
 preppy-config meshes/*.obj --group-by name    # frag01_rgb.obj -> object frag01, variant rgb
-preppy-config new-meshes/ --append            # add objects to an existing config.json
 preppy-config PHerc0118/ --catalog-group "P.Herc. 118"   # list them together on the website
-preppy-config --edit                          # change objects already in config.json
+preppy-config -o config.json                  # change a config you already have
+preppy-config meshes/ --yes                   # add with the proposed values and save, no menu
 ```
 
-When it finishes, it prints the `preppy` command to run next.
+If the config file (`-o`, default `config.json`) already exists, it is opened and
+new objects are added to it; `--force` starts from an empty config instead.
 
-### Grouping files into objects
+### The menu
 
-Each OBJ file becomes one **variant**, such as RGB or IR, and the viewer can
-switch between an object's variants. Choose how files are grouped into
-**objects** to match your folders:
+The main menu lists the config's objects the way the website's catalog will:
+under their groups, by their name in the group. Objects are numbered in that
+order:
 
-- `--group-by folder` (default): one object per folder. `frag01/frag01_rgb.obj`
-  and `frag01/frag01_ir.obj` become object `frag01` with variants `rgb` and
-  `ir`. A start shared by every file name in the folder, like `frag01_`, is
-  left out of the variant IDs.
-- `--group-by name`: split each file name at its last `_` (set another
-  character with `--separator`). Use this when the variants of one object are in
-  one folder together, or each in a folder of their own:
-  `Original/possum_detail2.obj` and `UV/possum_uv.obj` become object `possum`
-  with variants `detail2` and `uv`.
+```text
+config.json: 4 objects
+----------------------
+     Naples
+       P.Herc. 118
+  1)     PHerc0118Cr01  Cr. 1  (2 variants)
+  2)     PHerc0118Cr02  Cr. 2  (2 variants)
+  3)   PHerc0021        P.Herc. 21  (1 variant)
+  4) avocado            Avocado  (1 variant)
+[A]dd OBJ files, [E]dit, [G]roup, [R]emove, [S]ave, or [Q]uit?
+```
 
-### Answering the prompts
+- **Add** more OBJ files or folders as new objects.
+- **Edit** one object: its fields are listed with numbers; type a number to
+  change that field, `V` to change its variants, then `A` to accept your changes
+  or `C` to cancel them.
+- **Group** puts several objects in one catalog group at once, and proposes each
+  one's name in the group from its title, so `P.Herc. 118, Cr. 1` in group
+  `P.Herc. 118` is listed as `Cr. 1`.
+- **Remove** objects from the config.
 
-In a terminal, each prompt starts with a proposed value already filled in:
+To back out of Edit, Group or Remove, leave the answer empty.
+- **Save** writes the config, once it has no problems, and ends. **Quit** ends
+  without saving, after asking if there are unsaved changes.
+
+In a terminal, each answer starts with the current value already filled in:
 press Enter to keep it, edit it first, or delete it to leave an optional field
-empty. Lists, such as which variant the viewer opens first, are menus you move
-through with the arrow keys. When input comes from a pipe or script, each prompt
-reads a line instead: the proposed value is shown in brackets, Enter accepts it,
-and `-` leaves an optional field empty. `--yes` accepts every proposed value
-without asking, which is handy for a first draft you then edit by hand.
+empty. Catalog groups already in the config are offered as you type, and
+picking several objects is a checkbox list (Space ticks, Enter accepts). When
+input comes from a pipe or script, each answer is a line instead: the current
+value is shown in brackets, Enter keeps it, and `-` clears an optional field.
 
-| Prompt | Config field | Used for |
+| Field | Config key | Used for |
 | --- | --- | --- |
-| Object ID | `id` | Output folder and file names |
+| Object ID | `id` | Viewer links (`?object=`), and output names unless the folder is set |
+| Output folder | `prefix` | Output folder and file names; the same as the ID unless you set it |
 | Title | `title` | Object name shown in the viewer |
 | Subtitle | `subtitle` | Shown under the title in the viewer |
 | Catalog group | `group` | Group the object is listed under on the website, e.g. `P.Herc. 118`. Type `Collection > P.Herc. 118` to nest groups |
-| Name in group | `shortTitle` | The object's name under its group, e.g. `Cr. 1`. Only asked when there's a group |
+| Name in group | `shortTitle` | The object's name under its group, e.g. `Cr. 1`; the title unless you set it |
 | Inventory number | `inventory` | Stored in the manifest |
 | Description | `description` | Stored in the manifest |
 | Credit line | `credit` | Stored in the manifest |
 | Capture date | `date` | Stored in the manifest |
-| Texture background color to paint over | `nodataFill` | Solid color filling the unused parts of the texture, which preppy replaces so it doesn't bleed into the edges |
-| Variant ID | `suffix` | Variant file names and links to a variant |
+| Texture background color | `nodataFill` | Solid color filling the unused parts of the texture, which preppy paints over so it doesn't bleed into the edges |
+| Variant ID | `suffix` | Variant file names and links to a variant (`&variant=`) |
 | Variant name | `label` | Shown in the viewer's variant switcher |
-| Variant the viewer opens first | `"default": true` | The variant that loads first |
+| Default variant | `"default": true` | The variant the viewer opens first |
 
-Your answers for catalog group, credit line, capture date and background color
-are proposed again for the next object, so a batch only needs them typed once.
-Catalog groups already in the config are offered as you type. To propose these
-for the first object too, pass `--catalog-group`, `--credit`, `--date` and
-`--nodata-fill`. Name in group is proposed from the title without the group's
-name, so `P.Herc. 118, Cr. 1` in group `P.Herc. 118` becomes `Cr. 1`.
-`--units` sets the units for every object without asking; preppy assumes `cm`
-when it's left out.
+New objects get `--catalog-group`, `--credit`, `--date`, `--nodata-fill` and
+`--units` when you pass them; preppy assumes `cm` when the units are left out.
+Some fields aren't in the menu: `titles`, and each variant's own `credit`,
+`date`, `method` and `description`. Add them to the file by hand if you need
+them; see the [schema](templates/prep-models.schema.json).
 
-Some fields aren't asked for: `prefix`, `titles`, and each variant's own
-`credit`, `date`, `method` and `description`. Add them to the file by hand if you
-need them; see the [schema](templates/prep-models.schema.json).
+### Renaming
 
-### Editing a config
-
-`--edit` asks again about objects already in the config file (`-o`, default
-`config.json`). Pick which objects to review and which fields to ask about, such
-as only the catalog group. Each prompt proposes the object's current value, and
-the catalog group falls back to the last one you entered, so putting many
-existing objects into one group is mostly pressing Enter. Fields it doesn't ask
-about are kept as they are. OBJ files given with `--edit` are added as new
-objects after the review.
-
-Renaming an object or variant ID renames its output files and changes its
-viewer links (`?object=`, `&variant=`), and `--edit` notes this when you do it.
-An object with a `prefix` keeps its output folder unless you change the folder
-too; `--edit` asks for it. Output you already built keeps the old names: rebuild,
-then delete the old object folder from your output. In a merged catalog, replace
-a renamed object with `preppy-merge-items rebuilt/ --update catalog/ --remove
-OLD-ID`; when only its folder changed, a plain `--update` is enough and removes
-the old folder. `preppy --prune` removes a renamed variant's old files (unless
-you build with `--no-hash-names`).
-
-```shell
-preppy-config --edit -o config.json
-preppy-config --edit --yes --catalog-group "P.Herc. 118"   # group every ungrouped object
-```
+Changing an object's ID or output folder, or a variant's ID, renames its output
+files or changes its viewer links, and the menu notes what changes when you do
+it. Output you already built keeps the old names: rebuild, then delete the old
+object folder from your output. In a merged catalog, replace a renamed object
+with `preppy-merge-items rebuilt/ --update catalog/ --remove OLD-ID`; when only
+its folder changed, a plain `--update` is enough and removes the old folder.
+`preppy --prune` removes a renamed variant's old files (unless you build with
+`--no-hash-names`).
 
 ### Paths and checks
 
@@ -147,15 +141,14 @@ OBJ paths are written relative to `--data-root` (default: the current folder).
 Pass the same folder to `preppy --data-root` when you build. Files outside it are
 written with their full path.
 
-Before asking anything, `preppy-config`:
+Before opening the menu, `preppy-config`:
 
 - stops if an input doesn't exist or isn't an OBJ file;
 - warns about any OBJ whose material (`.mtl`) or texture file is missing, since
   preppy will fail on it until it's fixed;
-- stops if the config file can't be written there, so you don't lose your
-  answers;
-- stops if the config file already exists. Use `--append` to add objects to it,
-  or `--force` to replace it.
+- stops if the config file can't be written there, so you don't lose your work;
+- notes any problems in an existing config file; fix them from the menu before
+  saving.
 
 IDs may only use letters, digits, `.`, `_` and `-`. Object IDs and variant IDs
 within an object must be unique even ignoring capitalization: `ir` and `IR`
