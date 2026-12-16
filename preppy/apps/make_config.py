@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import (Callable, Dict, List, Mapping, Optional, Sequence, Set,
                     Union)
 
+from natsort import natsorted
+
 from preppy import config_builder as cb
 from preppy import manifest
 
@@ -317,24 +319,69 @@ class Session:
             cb.format_group(e.obj['group']) for e in self.entries
             if e.obj.get('group') and _group_ok(e.obj)))
 
-    def obj_files(self) -> Set[Path]:
-        """Every OBJ file the config already uses."""
-        return {(self.data_root / v['obj']).resolve()
-                for e in self.entries for v in e.obj['variants']}
+    def files(self, obj: Mapping) -> List[Path]:
+        """The OBJ files ``obj``'s variants use."""
+        return [(self.data_root / v['obj']).resolve()
+                for v in obj['variants']]
 
-    def add_objs(self, inputs: Sequence[str]) -> int:
-        """Add the OBJ files in ``inputs`` that aren't in the config yet, as
-        new objects with proposed values; returns how many were added."""
-        groups = _find_objs(inputs, self, self.data_root)
-        taken = self.taken()
+    def new_files(self, inputs: Sequence[str], used: Set[Path]) -> List[Path]:
+        """The OBJ files in ``inputs`` that aren't in ``used``, after reporting
+        any problems. Raises ``ValueError`` when an input can't be used."""
+        objs = cb.expand_inputs(inputs)
+        if not objs:
+            raise ValueError('no OBJ files found in ' + ', '.join(inputs))
+        new = [o for o in objs if o not in used]
+        if len(new) < len(objs):
+            print(f'Skipped {_count(len(objs) - len(new), "OBJ file")} already '
+                  'in the config.')
+        _report_problems(new, self.data_root)
+        return new
+
+    def add_objs(self, inputs: Sequence[str]) -> None:
+        """Add the OBJ files in ``inputs`` that aren't in the config yet. Files
+        that belong with one object already there become its variants; the rest
+        become new objects with proposed values."""
+        owners: Dict[Path, Set[int]] = {}
+        for i, e in enumerate(self.entries):
+            for path in self.files(e.obj):
+                owners.setdefault(path, set()).add(i)
+        new = set(self.new_files(inputs, set(owners)))
+        if not new:
+            return
+        taken, added = self.taken(), 0
+        # Group new files together with the config's, to see which belong.
+        groups = cb.group_objs(natsorted(new | set(owners), key=str),
+                               self.group_by, self.separator)
         for proposed_id, members in groups.items():
+            fresh = [m for m in members if m['path'] in new]
+            if not fresh:
+                continue
+            belongs = set().union(*(owners.get(m['path'], ())
+                                    for m in members))
+            if len(belongs) == 1:
+                add_variants(self, self.entries[belongs.pop()].obj,
+                             [m['path'] for m in fresh])
+                continue
             object_id = cb.unused_name(proposed_id, taken)
             taken[cb.name_key(object_id)] = object_id
             self.entries.append(Entry(cb.propose_object(
-                object_id, members, data_root=self.data_root,
+                object_id, fresh, data_root=self.data_root,
                 defaults=self.defaults)))
-        self.changed = self.changed or bool(groups)
-        return len(groups)
+            added += 1
+        if added:
+            print(f'Added {_count(added, "new object")} with proposed values.')
+        self.changed = True
+
+
+def add_variants(session: Session, obj: Dict, paths: Sequence[Path]) -> None:
+    """Add OBJ files to ``obj`` as variants with proposed IDs."""
+    taken = [v['suffix'] for v in obj['variants'] if v.get('suffix')]
+    suffixes = cb.propose_suffixes(paths, session.files(obj), taken)
+    obj['variants'] += [
+        cb.build_variant(s, cb.config_obj_path(p, session.data_root))
+        for s, p in zip(suffixes, paths)]
+    print(f'Added to {_id(obj)}: variant{"" if len(paths) == 1 else "s"} '
+          f'{", ".join(suffixes)}.')
 
 
 def load(path: Path, *, force: bool = False) -> List[Entry]:
@@ -401,26 +448,9 @@ def _file_only_problems(config: Sequence[Mapping]) -> List[str]:
     return problems
 
 
-def _find_objs(inputs: Sequence[str], session: Session,
-               data_root: Path) -> Dict:
-    """The OBJs in ``inputs`` that aren't in the config yet, grouped into
-    objects, after reporting problems. Raises ``ValueError`` when an input
-    can't be used."""
-    objs = cb.expand_inputs(inputs)
-    if not objs:
-        raise ValueError('no OBJ files found in ' + ', '.join(inputs))
-    # Group before leaving any out, so new files get the same variant IDs.
-    used = session.obj_files()
-    groups = {i: [m for m in members if m['path'] not in used]
-              for i, members in cb.group_objs(objs, session.group_by,
-                                              session.separator).items()}
-    groups = {i: members for i, members in groups.items() if members}
-    skipped = sum(o in used for o in objs)
-    if skipped:
-        print(f'Skipped {_count(skipped, "OBJ file")} already in the config.')
-    objs = [o for o in objs if o not in used]
-    if not objs:
-        return {}
+def _report_problems(objs: Sequence[Path], data_root: Path) -> None:
+    """Warn about OBJ files preppy can't build, or that are outside the data
+    root."""
     problems = [p for obj in objs for p in cb.check_obj(obj)]
     if problems:
         _warn("Warning: preppy will fail on these files until they're fixed:")
@@ -432,9 +462,6 @@ def _find_objs(inputs: Sequence[str], session: Session,
               f'{"is" if one else "are"} outside {data_root}, so '
               f'{"its full path is" if one else "their full paths are"} '
               'written to the config.')
-    print(f'Found {_count(len(objs), "new OBJ file")} in '
-          f'{_count(len(groups), "object")}.')
-    return groups
 
 
 def save(session: Session, ui: Optional[LineUI] = None) -> bool:
@@ -593,17 +620,18 @@ def menu(session: Session, ui: LineUI) -> bool:
 
 
 def _menu_add(session: Session, ui: LineUI) -> None:
+    _ask_files(ui, session.add_objs)
+
+
+def _ask_files(ui: LineUI, add: Callable[[List[str]], None]) -> None:
+    """Ask for OBJ files or folders and pass them to ``add``."""
     text = ui.ask('OBJ files or folders to add (separate them with spaces)')
     if not text:
         return
     try:
-        added = session.add_objs(_split_paths(text))
+        add(_split_paths(text))
     except ValueError as e:
         print("Can't add these:\n  " + str(e).replace('\n', '\n  '))
-        return
-    if added:
-        print(f'Added {_count(added, "object")} with proposed values. Edit '
-              f'{"it" if added == 1 else "them"} with E.')
 
 
 def _menu_edit(session: Session, ui: LineUI) -> None:
@@ -747,7 +775,7 @@ def edit_object(session: Session, index: int, ui: LineUI) -> None:
                 session.changed = True
             return
         elif action == 'v':
-            _edit_variants(obj, entry.original, ui)
+            _edit_variants(session, index, obj, ui)
         elif action is not None:
             with _ctrl_c_goes_back():
                 _edit_field(session, index, obj, FIELDS[action], ui)
@@ -845,25 +873,62 @@ def _rename_steps(old_id: str, new_id: str, old_folder: str,
             + f'\n    {command}')
 
 
-def _edit_variants(obj: Dict, original: Optional[Mapping], ui: LineUI):
+def _edit_variants(session: Session, index: int, obj: Dict, ui: LineUI):
     variants = obj['variants']
-    before = (original or {}).get('variants') or []
-    prompt = (f'Variant to edit [1-{len(variants)}], [D]efault (which opens '
-              f'first), or [B]ack? ')
+    before = (session.entries[index].original or {}).get('variants') or []
+
+    def loaded_id(var):
+        """The ID ``var`` had in the file, or None if it's new."""
+        ids = [b.get('suffix') for b in before if b.get('obj') == var['obj']]
+        return ids[0] if len(ids) == 1 else None
+
     while True:
+        prompt = (f'Variant to edit [1-{len(variants)}], [A]dd, [R]emove, '
+                  f'[D]efault (which opens first), or [B]ack? ')
         _heading(f'Variants of {_id(obj)} (* opens first)')
         _show_variants(obj)
         action = _menu_choice(ui, prompt,
-                              _choice('default back', len(variants)), 'b')
+                              _choice('add remove default back',
+                                      len(variants)), 'b')
         if action == 'b':
             return
         with _ctrl_c_goes_back():
-            if action == 'd':
+            if action == 'a':
+                used = {p for i, e in enumerate(session.entries)
+                        for p in session.files(obj if i == index else e.obj)}
+
+                def add(inputs):
+                    new = session.new_files(inputs, used)
+                    if new:
+                        add_variants(session, obj, new)
+                _ask_files(ui, add)
+            elif action == 'r':
+                _remove_variant(variants, loaded_id, ui)
+            elif action == 'd':
                 _pick_default(variants, ui)
             elif action is not None:
-                old = (before[action].get('suffix')
-                       if action < len(before) else None)
-                _edit_variant(obj, action, old, ui)
+                _edit_variant(obj, action, loaded_id(variants[action]), ui)
+
+
+def _remove_variant(variants: List[Dict], loaded_id: Callable,
+                    ui: LineUI) -> None:
+    if len(variants) < 2:
+        print('An object needs at least one variant. To remove the whole '
+              'object, use Remove in the main menu.')
+        return
+    n = ui.ask(f'Variant to remove [1-{len(variants)}]',
+               convert=_number(len(variants)))
+    if n is None:
+        return
+    var = variants.pop(n)
+    print(f'Removed variant {var.get("suffix") or "?"}.')
+    if var.get('default'):
+        variants[0] = cb.ordered_variant({**variants[0], 'default': True})
+        print(f'{variants[0].get("suffix") or "?"} now opens first.')
+    if loaded_id(var):
+        print('  Note: output you already built keeps its files. After '
+              'rebuilding,\n  preppy --prune removes them (unless you build '
+              'with --no-hash-names).')
 
 
 def _pick_default(variants: List[Dict], ui: LineUI) -> None:
@@ -917,14 +982,15 @@ Create or change a preppy input config.
 
 Opens the config file (-o) if it exists, and adds any OBJ files you give as new
 objects: by default, one object per folder, with each OBJ file a variant such
-as RGB or IR. Every new object gets proposed values (its ID, title, variant IDs
+as RGB or IR. Files that belong with an object already in the config are added
+to it as variants. Every new object gets proposed values (its ID, title, variant IDs
 and so on). Then a menu lists the objects, so you can edit them, put them in
 catalog groups, remove them, and save.''',
         epilog=EXAMPLES)
     parser.add_argument('inputs', nargs='*', metavar='OBJ',
                         help='OBJ files, or folders to search for OBJ files, '
-                             'to add as new objects. Files already in the '
-                             'config are skipped')
+                             'to add. Files already in the config are '
+                             'skipped')
     parser.add_argument('-o', '--output', default='config.json', metavar='FILE',
                         help='Config file to open and save (default: '
                              'config.json)')

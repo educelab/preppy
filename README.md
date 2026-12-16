@@ -63,8 +63,10 @@ preppy-config meshes/ --yes                   # add with the proposed values and
 If the config file (`-o`, default `config.json`) already exists, it is opened and
 new objects are added to it; `--force` starts from an empty config instead.
 OBJ files the config already uses are skipped, so you can run the same command
-again after adding files. New files from a folder that's already in the config
-become a new object.
+again after adding files. A new file that belongs with one object in the config
+(it's in the same folder, or has the same name with `--group-by name`) is added
+to that object as a variant; use the same `--group-by` as before. Other new files
+become new objects.
 
 ### The menu
 
@@ -84,10 +86,10 @@ config.json: 4 objects
 [A]dd OBJ files, [E]dit, [G]roup, [R]emove, [S]ave, or [Q]uit?
 ```
 
-- **Add** more OBJ files or folders as new objects.
+- **Add** more OBJ files or folders, sorted into objects and variants as above.
 - **Edit** one object: its fields are listed with numbers; type a number to
-  change that field, `V` to change its variants, then `A` to accept your changes
-  or `C` to cancel them.
+  change that field, `V` to add, remove or change its variants, then `A` to
+  accept your changes or `C` to cancel them.
 - **Group** puts several objects in one catalog group at once, and proposes each
   one's name in the group from its title, so `P.Herc. 118, Cr. 1` in group
   `P.Herc. 118` is listed as `Cr. 1`. Names you set yourself are kept.

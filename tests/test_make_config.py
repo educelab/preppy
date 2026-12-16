@@ -508,12 +508,6 @@ def test_objs_already_in_the_config_are_skipped(tmp_path, capsys):
     assert again == first
     assert 'Skipped 4 OBJ files' in capsys.readouterr().out
 
-    # A new file beside known ones keeps the variant ID it would have had.
-    _mesh(tmp_path / 'frag01' / 'frag01_pgs.obj')
-    _, more = _run(tmp_path, [*dirs, '--yes'])
-    assert more[:2] == first and len(more) == 3
-    assert [v['suffix'] for v in more[2]['variants']] == ['pgs']
-
 
 def test_changing_the_group_updates_a_proposed_name(tmp_path):
     config = [_obj(title='P.Herc. 118, Cr. 1', group='P.Herc. 118',
@@ -623,3 +617,98 @@ def test_terminal_ctrl_d_acts_like_ctrl_c():
         pipe.send_text('\x04')
         with pytest.raises(KeyboardInterrupt):
             make_config.TerminalUI().ask('Title')
+
+
+# --- Adding and removing variants --------------------------------------------
+
+def _suffixes(obj):
+    return [v['suffix'] for v in obj['variants']]
+
+
+@pytest.mark.parametrize('folder_only', [True, False])
+def test_new_file_joins_the_object_it_belongs_with(tmp_path, capsys,
+                                                   folder_only):
+    dirs = _two_objects(tmp_path)
+    _, first = _run(tmp_path, [*dirs, '--yes'])
+    pgs = _mesh(tmp_path / 'frag01' / 'frag01_pgs.obj')
+    _mesh(tmp_path / 'frag03' / 'frag03_rgb.obj')
+    inputs = [tmp_path] if folder_only else [pgs, tmp_path / 'frag03']
+    _, more = _run(tmp_path, [*inputs, '--yes'])
+    assert [o['id'] for o in more] == ['frag01', 'frag02', 'frag03']
+    assert _suffixes(more[0]) == ['ir', 'rgb', 'pgs']
+    assert more[0]['variants'][:2] == first[0]['variants']
+    assert more[1] == first[1] and cb.validate_config(more) == []
+    assert 'Added to frag01: variant pgs.' in capsys.readouterr().out
+
+
+def test_new_file_joins_a_renamed_object_when_grouped_by_name(tmp_path):
+    for name in ('a_rgb', 'b_rgb', 'a_ir'):
+        _mesh(tmp_path / 'm' / f'{name}.obj')
+    config = [_obj('First', variants=[{'suffix': 'rgb', 'obj': 'm/a_rgb.obj'}]),
+              _obj('Second', variants=[{'suffix': 'x', 'obj': 'm/b_rgb.obj'}])]
+    _, saved = _run(tmp_path, [tmp_path / 'm', '--group-by', 'name', '--yes'],
+                    config=config)
+    assert [_suffixes(o) for o in saved] == [['rgb', 'ir'], ['x']]
+
+
+def test_new_file_is_a_new_object_when_its_folder_is_shared(tmp_path):
+    for name in ('a', 'b', 'c'):
+        _mesh(tmp_path / 'm' / f'{name}.obj')
+    config = [_obj('one', variants=[{'suffix': 'x', 'obj': 'm/a.obj'}]),
+              _obj('two', variants=[{'suffix': 'x', 'obj': 'm/b.obj'}])]
+    _, saved = _run(tmp_path, [tmp_path / 'm', '--yes'], config=config)
+    assert saved[:2] == config and [o['id'] for o in saved[2:]] == ['m']
+    assert _suffixes(saved[2]) == ['c']
+
+
+def test_added_variant_id_avoids_the_ones_in_use(tmp_path):
+    _mesh(tmp_path / 'f' / 'f_a.obj')
+    _mesh(tmp_path / 'f' / 'f_b.obj')
+    config = [_obj('f', variants=[{'suffix': 'B', 'obj': 'f/f_a.obj'}])]
+    _, saved = _run(tmp_path, [tmp_path / 'f', '--yes'], config=config)
+    assert _suffixes(saved[0]) == ['B', 'b-2']
+
+
+def test_variant_menu_adds_a_file_from_anywhere(tmp_path):
+    dirs = _two_objects(tmp_path)
+    pgs = _mesh(tmp_path / 'scans' / 'pgs.obj')
+    in_use = tmp_path / 'frag02' / 'frag02_ir.obj'
+    answers = ['e', '1', 'v', 'a', str(tmp_path / 'nope'),
+               'a', f'{pgs} {in_use}', 'b', 'a', 's']
+    _, saved = _run(tmp_path, dirs, answers)
+    assert _suffixes(saved[0]) == ['ir', 'rgb', 'pgs']
+    assert saved[0]['variants'][2]['obj'] == 'scans/pgs.obj'
+    assert _suffixes(saved[1]) == ['ir', 'rgb']
+
+
+def test_variant_changes_are_dropped_on_cancel(tmp_path):
+    dirs = _two_objects(tmp_path)
+    pgs = _mesh(tmp_path / 'scans' / 'pgs.obj')
+    answers = ['e', '1', 'v', 'a', str(pgs), 'r', '1', 'b', 'c', 'y', 's']
+    _, saved = _run(tmp_path, dirs, answers)
+    assert _suffixes(saved[0]) == ['ir', 'rgb']
+
+
+def test_removing_variants(tmp_path, capsys):
+    config = [_obj(variants=[
+        {'suffix': 'rgb', 'obj': 'a.obj', 'default': True},
+        {'suffix': 'ir', 'obj': 'b.obj'}, {'suffix': 'uv', 'obj': 'c.obj'}])]
+    # Remove the default; then rename "uv", whose position has shifted; then
+    # back out of one removal, do another, and fail to remove the last.
+    answers = ['e', '1', 'v', 'r', '1', '2', 'uv365', '', 'r', '', 'r', '1',
+               'r', 'b', 'a', 's']
+    _, saved = _run(tmp_path, [], answers, config)
+    assert saved[0]['variants'] == [{'suffix': 'uv365', 'obj': 'c.obj',
+                                     'default': True}]
+    out = capsys.readouterr().out
+    assert 'ir now opens first' in out and 'uv365 now opens first' in out
+    assert '&variant=uv -> &variant=uv365' in out
+    assert 'at least one variant' in out and 'preppy --prune' in out
+
+
+def test_removed_file_can_be_added_back(tmp_path):
+    dirs = _two_objects(tmp_path)
+    ir = dirs[0] / 'frag01_ir.obj'
+    answers = ['e', '1', 'v', 'r', '1', 'a', str(ir), 'b', 'a', 's']
+    _, saved = _run(tmp_path, dirs, answers)
+    assert _suffixes(saved[0]) == ['rgb', 'ir']

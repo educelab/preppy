@@ -157,6 +157,16 @@ def group_objs(objs: Sequence[Path], group_by: str = 'folder',
     return result
 
 
+def propose_suffixes(objs: Sequence[Path], beside: Sequence[Path],
+                     taken: Iterable[str]) -> List[str]:
+    """Variant suffixes for ``objs`` joining an object that has the files in
+    ``beside`` and the suffixes in ``taken``: their file names, minus any
+    prefix they all share."""
+    stems = _strip_shared_prefix([p.stem for p in [*objs, *beside]])
+    names = [slugify(s, 'variant') for s in stems[:len(objs)]]
+    return _dedupe([*taken, *names])[-len(names):]
+
+
 def config_obj_path(obj: Path, data_root: Path) -> str:
     """The ``obj`` value to write: relative to ``data_root`` when the file lives
     under it (how ``preppy`` resolves it), else absolute. Always POSIX-style."""
