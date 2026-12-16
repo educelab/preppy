@@ -172,7 +172,8 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=()):
     ``base`` is an existing catalog seeding the merge (an incremental update):
     its objects are planned with a ``src_dir`` of ``None`` — already in place,
     nothing to copy — and keep their position in the listing. A source
-    redeclaring one replaces it without ``overwrite``; that is the point.
+    redeclaring one replaces it without ``overwrite``; that is the point. A
+    base that itself lists an id twice is an error.
 
     Objects whose id is in ``remove`` are left out; an id found nowhere is an
     error, and so is one a source provides in an update (adding and removing
@@ -181,7 +182,6 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=()):
     """
     remove = set(remove)
     planned = OrderedDict()
-    claimed = {}  # folder name, casefolded -> object id
     replaceable = set()
     found = set()
     vacated = []
@@ -203,11 +203,10 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=()):
                     vacated.append(subdir)
                 continue
 
-            owner = claimed.get(subdir.casefold())
-            if owner is not None and owner != oid:
+            if is_base and oid in planned:
                 raise ValueError(
-                    f"objects '{owner}' and '{oid}' both use folder "
-                    f"'{subdir}'")
+                    f"the catalog in '{root}' lists object '{oid}' twice. "
+                    f"Delete one of the entries from its {INDEX_NAME} first")
             if oid in planned and oid not in replaceable and not overwrite:
                 raise ValueError(
                     f"duplicate object '{oid}': '{root}' has it too. Add "
@@ -215,11 +214,9 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=()):
 
             # A replaced object that moved folders frees its old one.
             prev = planned.get(oid)
-            if prev is not None and prev[1].casefold() != subdir.casefold():
-                claimed.pop(prev[1].casefold(), None)
-                if prev[0] is None:
-                    vacated.append(prev[1])
-            claimed[subdir.casefold()] = oid
+            if (prev is not None and prev[0] is None
+                    and prev[1].casefold() != subdir.casefold()):
+                vacated.append(prev[1])
             src = None if is_base else root / subdir
             planned[oid] = (src, subdir, path, leaf)
             if is_base:
@@ -231,11 +228,30 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=()):
     if missing:
         raise ValueError(f"can't remove {', '.join(map(repr, missing))}: no "
                          f'object has that ID in the catalog or the sources')
+    # Compare the final folders, so one object can take over a folder another
+    # moved out of, whichever is listed first.
+    claimed = {}  # folder name, casefolded -> object id
+    for oid, (_, subdir, _, _) in planned.items():
+        owner = claimed.setdefault(subdir.casefold(), oid)
+        if owner != oid:
+            raise ValueError(f"objects '{owner}' and '{oid}' both use folder "
+                             f"'{subdir}'")
     # Keep a folder a kept object uses, even under other capitalization:
     # on macOS and Windows it's the same folder.
     removed_dirs = [d for d in dict.fromkeys(vacated)
                     if d.casefold() not in claimed]
     return list(planned.values()), removed_dirs
+
+
+def _check_sources_outside(sources, folders):
+    """Refuse to replace or delete a folder that holds one of the sources."""
+    for folder in filter(Path.exists, folders):
+        for source in sources:
+            root = index_root(source).resolve()
+            if any(p.samefile(folder) for p in (root, *root.parents)):
+                raise ValueError(
+                    f"can't merge '{root}' here: object folder '{folder}' "
+                    f'would replace it. Write to another folder')
 
 
 def copy_object_dir(src, dst):
@@ -282,18 +298,31 @@ def merge_output_dirs(sources, out_dir, *, overwrite=False, sort=False,
             if src is not None and not src.is_dir():
                 raise FileNotFoundError(f"can't find object folder '{src}' "
                                         f'listed in its {INDEX_NAME}')
-        for src, subdir, _, _ in planned:
-            # A source that is the output itself is already in place.
-            dst = out_dir / subdir
-            if src is not None and src.resolve() != dst.resolve():
-                copy_object_dir(src, dst)
-        for subdir in removed_dirs:
-            shutil.rmtree(out_dir / subdir, ignore_errors=True)
+        # A source that is the output itself is already in place.
+        copies = [(src, out_dir / subdir) for src, subdir, _, _ in planned
+                  if src is not None
+                  and src.resolve() != (out_dir / subdir).resolve()]
+        _check_sources_outside(sources, [dst for _, dst in copies]
+                               + [out_dir / d for d in removed_dirs])
+        for src, dst in copies:
+            copy_object_dir(src, dst)
 
     tree = manifest.build_index((path, leaf) for _, _, path, leaf in planned)
     if sort:
         tree = manifest.sort_index(tree)
     manifest.write_json(tree, out_dir / INDEX_NAME)
+    # Delete last, so the listing never names a folder that's already gone.
+    failed = []
+    for folder in [] if index_only else [out_dir / d for d in removed_dirs]:
+        try:
+            if folder.exists():
+                shutil.rmtree(folder)
+        except OSError as e:
+            failed.append(f"'{folder}' ({e.strerror or e})")
+    if failed:
+        raise OSError("the catalog's listing was updated, but these folders "
+                      "couldn't be deleted, so delete them yourself: "
+                      + ', '.join(failed))
     return tree
 
 

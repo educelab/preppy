@@ -102,6 +102,11 @@ def prune(directory: PathLike, keep: Iterable[str], *,
     candidates = [p for p in directory.iterdir()
                   if p.is_file() and is_hashed_asset(p.name)
                   and p.name not in keep_set]
+    # Where names ignore case, a kept "x_IR" may be on disk as "x_ir".
+    kept = [directory / name for name in keep_set
+            if (directory / name).is_file()]
+    candidates = [p for p in candidates
+                  if not any(p.samefile(k) for k in kept)]
 
     if keep_last > 0:
         by_stem: Dict[Tuple[str, str], List[Path]] = {}

@@ -142,6 +142,10 @@ its folder changed, a plain `--update` is enough and removes the old folder.
 `preppy --prune` removes a renamed variant's old files (unless you build with
 `--no-hash-names`).
 
+If you only change capitalization, move the old files out of your output *before*
+rebuilding: macOS and Windows treat both names as the same file and would keep
+the old one.
+
 ### Paths and checks
 
 OBJ paths are written relative to `--data-root` (default: the current folder).

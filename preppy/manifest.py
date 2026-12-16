@@ -18,7 +18,10 @@ Builders are pure dict factories (no I/O) so they unit-test without the
 toolchain; :func:`write_json` is the only side-effecting helper.
 """
 
+import contextlib
 import json
+import os
+import shutil
 from pathlib import Path
 from typing import (Dict, Iterable, Iterator, List, Mapping, Optional,
                     Sequence, Tuple, Union)
@@ -179,10 +182,14 @@ def index_leaves(tree: Sequence[Mapping],
             title = node.get('title')
             if not isinstance(title, str) or not title:
                 raise ValueError('catalog group without a title')
+            if not isinstance(node['subitems'], list):
+                raise ValueError(f'catalog group {title!r} needs a list of '
+                                 f'"subitems"')
             yield from index_leaves(node['subitems'], path + (title,))
-        elif not node.get('object') or not node.get('manifest'):
+        elif not all(isinstance(node.get(k), str) and node[k]
+                     for k in ('object', 'manifest', 'title')):
             raise ValueError(f'catalog entry {dict(node)!r} needs an '
-                             f'"object" and a "manifest"')
+                             f'"object", a "manifest" and a "title"')
         else:
             yield path, dict(node)
 
@@ -201,10 +208,23 @@ def object_prefix(object_cfg: Mapping) -> Optional[str]:
 
 
 def write_json(data: Mapping, path: PathLike, *, indent: int = 2) -> Path:
-    """Write ``data`` as UTF-8 JSON to ``path`` (creating parents); return it."""
+    """Write ``data`` as UTF-8 JSON to ``path`` (creating parents); return it.
+
+    An existing file is replaced only once the new one is fully written.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('w', encoding='utf8') as f:
-        json.dump(data, f, indent=indent, ensure_ascii=False)
-        f.write('\n')
+    target = path.resolve()  # write through a symlink, don't replace it
+    tmp = target.with_name(target.name + '.tmp')
+    try:
+        with tmp.open('w', encoding='utf8') as f:
+            json.dump(data, f, indent=indent, ensure_ascii=False)
+            f.write('\n')
+        if target.exists():
+            with contextlib.suppress(OSError):  # e.g. some network shares
+                shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return path

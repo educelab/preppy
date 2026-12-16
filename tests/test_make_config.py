@@ -2,6 +2,7 @@
 menu (driven by scripted answers, so no terminal is needed)."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -226,6 +227,7 @@ def test_rename_steps_match_what_changed():
 
     case_only = steps('frag01', 'Frag01', 'frag01', 'Frag01')
     assert 'delete' not in case_only and '--remove frag01' in case_only
+    assert 'Before rebuilding, move frag01/ out' in ' '.join(case_only.split())
 
 
 # --- The menu --------------------------------------------------------------
@@ -712,3 +714,75 @@ def test_removed_file_can_be_added_back(tmp_path):
     answers = ['e', '1', 'v', 'r', '1', 'a', str(ir), 'b', 'a', 's']
     _, saved = _run(tmp_path, dirs, answers)
     assert _suffixes(saved[0]) == ['rgb', 'ir']
+
+
+def test_ctrl_c_at_a_yes_no_question_keeps_the_edits(tmp_path):
+    answers = ['e', '1', '3', 'Edited', 'c', KeyboardInterrupt, 'a',
+               'q', KeyboardInterrupt, 's']
+    code, saved = _run(tmp_path, [], answers, [_obj()])
+    assert code == 0 and saved[0]['title'] == 'Edited'
+
+
+@pytest.mark.parametrize('short, expected', [
+    ('Cr. 1', 'Cr. 2'), ('Recto', 'Recto'), (None, None)])
+def test_changing_the_title_updates_a_proposed_name(tmp_path, short, expected):
+    config = [_obj(title='P.Herc. 118, Cr. 1', group='P.Herc. 118',
+                   shortTitle=short)]
+    _, saved = _run(tmp_path, [], ['e', '1', '3', 'P.Herc. 118, Cr. 2', 'a',
+                                   's'], config)
+    assert saved[0].get('shortTitle') == expected
+
+
+def test_titling_a_new_grouped_object_proposes_its_name(tmp_path):
+    _, saved = _run(tmp_path, [_two_objects(tmp_path)[0], '--catalog-group',
+                               'P.Herc. 118'],
+                    ['e', '1', '3', 'P.Herc. 118, Cr. 1', 'a', 's'])
+    assert saved[0]['shortTitle'] == 'Cr. 1'
+
+
+def test_added_paths_expand_the_home_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
+    _two_objects(tmp_path)
+    _, saved = _run(tmp_path, [], ['a', '~/frag01', 's'])
+    assert [o['id'] for o in saved] == ['frag01']
+
+
+def test_output_that_is_a_folder_stops_with_a_message(tmp_path):
+    with pytest.raises(SystemExit, match="it's a folder"):
+        make_config.main(['-o', str(tmp_path)], _ui([]))
+
+
+@pytest.mark.parametrize('new, prune', [('IR', False), ('infrared', True)])
+def test_variant_rename_note_handles_a_change_of_case(tmp_path, capsys, new,
+                                                      prune):
+    config = [_obj(variants=[{'suffix': 'ir', 'obj': 'a.obj'}])]
+    _run(tmp_path, [], ['e', '1', 'v', '1', new, '', 'b', 'a', 's'], config)
+    out = capsys.readouterr().out
+    assert ('preppy --prune' in out) is prune
+    assert ('Before rebuilding, delete a_ir.*' in out) is not prune
+
+
+def test_adding_notes_config_files_missing_from_the_data_root(tmp_path, capsys):
+    a, b = _two_objects(tmp_path)
+    _run(tmp_path, [a, '--yes'])
+    _run(tmp_path, [b, '--yes'])
+    assert "can't find" not in capsys.readouterr().err
+    out = tmp_path / 'config.json'
+    make_config.main([str(b), '-o', str(out), '--data-root',
+                      str(tmp_path / 'frag02'), '--yes'])
+    assert "can't find 4 OBJ files the config" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() == 0,
+                    reason='needs folder permissions to apply')
+def test_unwritable_folder_stops_before_the_menu(tmp_path):
+    folder = tmp_path / 'locked'
+    folder.mkdir()
+    (folder / 'config.json').write_text(json.dumps([_obj()]))
+    folder.chmod(0o555)
+    try:
+        with pytest.raises(SystemExit, match='permission denied'):
+            make_config.main(['-o', str(folder / 'config.json')], _ui([]))
+    finally:
+        folder.chmod(0o755)

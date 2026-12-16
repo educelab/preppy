@@ -135,6 +135,10 @@ def test_index_leaves_rejects_malformed_nodes():
         list(manifest.index_leaves([{'title': 'X'}]))
     with pytest.raises(ValueError, match='group without a title'):
         list(manifest.index_leaves([{'subitems': []}]))
+    with pytest.raises(ValueError, match='a "title"'):
+        list(manifest.index_leaves([{'object': 'A', 'manifest': 'A/m.json'}]))
+    with pytest.raises(ValueError, match='list of "subitems"'):
+        list(manifest.index_leaves([{'title': 'G', 'subitems': None}]))
 
 
 def test_sort_index_natural_order_at_every_level():
@@ -155,3 +159,11 @@ def test_write_json_roundtrip(tmp_path):
     assert out.exists()
     assert json.loads(out.read_text()) == data
     assert out.read_text().endswith('\n')
+
+
+def test_failed_write_json_keeps_the_old_file(tmp_path):
+    path = manifest.write_json({'old': 1}, tmp_path / 'index.json')
+    with pytest.raises(TypeError):
+        manifest.write_json({'new': 1, 'bad': object()}, path)
+    assert json.loads(path.read_text()) == {'old': 1}
+    assert [p.name for p in tmp_path.iterdir()] == ['index.json']

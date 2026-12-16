@@ -134,3 +134,10 @@ def test_prune_keep_last_dry_run(tmp_path):
     removed = cache.prune(tmp_path, keep=set(), keep_last=1, dry_run=True)
     assert len(removed) == 2  # 2 oldest would be dropped...
     assert len(list(tmp_path.iterdir())) == 3  # ...but nothing is unlinked
+
+
+def test_prune_keeps_a_file_kept_under_another_capitalization(tmp_path):
+    (tmp_path / 'A_ir.12345678.glb').write_bytes(b'old')
+    (tmp_path / 'A_IR.12345678.glb').write_bytes(b'new')
+    cache.prune(tmp_path, ['A_IR.12345678.glb'])
+    assert (tmp_path / 'A_IR.12345678.glb').read_bytes() == b'new'

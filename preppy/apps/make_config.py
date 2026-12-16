@@ -235,7 +235,8 @@ def _ctrl_c_goes_back():
 
 
 def _yes(ui: LineUI, question: str) -> bool:
-    return ui.ask(f'{question} (y/N)? ', convert=lambda v: v.lower()) in (
+    """Ask a yes/no question; Ctrl-C counts as no."""
+    return _menu_choice(ui, f'{question} (y/N)? ', str.lower, 'n') in (
         'y', 'yes')
 
 
@@ -345,6 +346,12 @@ class Session:
         for i, e in enumerate(self.entries):
             for path in self.files(e.obj):
                 owners.setdefault(path, set()).add(i)
+        missing = sum(not path.is_file() for path in owners)
+        if missing:
+            _warn(f"Note: can't find {_count(missing, 'OBJ file')} the config "
+                  f'already uses. Its paths are read relative to '
+                  f'{self.data_root}; if it was made with another --data-root, '
+                  f'quit and use that one, or files may be added twice.')
         new = set(self.new_files(inputs, set(owners)))
         if not new:
             return
@@ -522,6 +529,16 @@ def _regroup(obj: Dict, group) -> None:
         _set(obj, 'shortTitle', _short_title(obj, group))
 
 
+def _retitle(obj: Dict, title: str) -> None:
+    """Set ``obj``'s title. Its name in the group is proposed again from it,
+    unless the name was set by hand."""
+    group = obj.get('group')
+    proposed = group and obj.get('shortTitle') == _short_title(obj, group)
+    _set(obj, 'title', title)
+    if proposed:
+        _set(obj, 'shortTitle', _short_title(obj, group))
+
+
 def _listing_name(obj: Mapping) -> str:
     """How an object is listed on the website: ``P.Herc. 118 > Cr. 1``."""
     group = cb.format_group(obj.get('group'))
@@ -629,7 +646,7 @@ def _ask_files(ui: LineUI, add: Callable[[List[str]], None]) -> None:
     if not text:
         return
     try:
-        add(_split_paths(text))
+        add([os.path.expanduser(p) for p in _split_paths(text)])
     except ValueError as e:
         print("Can't add these:\n  " + str(e).replace('\n', '\n  '))
 
@@ -811,6 +828,9 @@ def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
     if key == 'group':
         _regroup(obj, cb.parse_group(value))
         return
+    if key == 'title':
+        _retitle(obj, value)
+        return
     if key == 'nodataFill' and value is None and current is None:
         return  # keep a null, which isn't the same as no color set
     if key == 'prefix' and value == obj.get('id'):
@@ -858,6 +878,10 @@ def _rename_steps(old_id: str, new_id: str, old_folder: str,
     # Windows, so deleting the "old" one would delete the new one.
     moved = old_folder.casefold() != new_folder.casefold()
     steps = 'After rebuilding, '
+    if not moved and old_folder != new_folder:
+        steps = (f'Before rebuilding, move {old_folder}/ out of your output, '
+                 f'or macOS and Windows keep the old capitalization. '
+                 + steps)
     if moved:
         steps += f'delete {old_folder}/ from your output, and '
     command = 'preppy-merge-items <rebuilt output>/ --update <catalog>/'
@@ -961,14 +985,20 @@ def _edit_variant(obj: Dict, n: int, old: Optional[str], ui: LineUI) -> None:
     variants[n] = cb.ordered_variant(var)
     if old and old != suffix:
         folder = manifest.object_prefix(obj)
+        if old.casefold() == suffix.casefold():
+            cleanup = (f'Before rebuilding, delete {folder}_{old}.* from your '
+                       f'output, or macOS and Windows keep the old '
+                       f'capitalization.')
+        else:
+            cleanup = ('After rebuilding, preppy --prune removes the old files '
+                       '(unless you build with --no-hash-names).')
         print(f"  Note: this changes the variant's\n"
               f'    - files: {folder}_{old}.* -> {folder}_{suffix}.*\n'
               f'    - viewer links: &variant={old} -> &variant={suffix}\n'
-              f'  After rebuilding, preppy --prune removes the old files '
-              f'(unless you\n'
-              f'  build with --no-hash-names). To update a catalog, merge the '
-              f'rebuilt\n'
-              f'  output into it with preppy-merge-items --update.')
+              + textwrap.fill(f'{cleanup} To update a catalog, merge the '
+                              f'rebuilt output into it with '
+                              f'preppy-merge-items --update.', 76,
+                              initial_indent='  ', subsequent_indent='  '))
 
 
 # --- Command line -------------------------------------------------------------------
@@ -1044,8 +1074,13 @@ def _check_writable(output: Path) -> None:
     if not folder.is_dir():
         raise SystemExit(f"error: can't write {output}: folder {folder} "
                          "doesn't exist")
-    target = output if output.exists() else folder
-    if not os.access(target, os.W_OK):
+    if output.is_dir():
+        raise SystemExit(f"error: can't write {output}: it's a folder. Give a "
+                         'file name, such as '
+                         f"{output / 'config.json'}")
+    # Saving writes a new file beside the old one, so it needs the folder too.
+    if not (os.access(folder, os.W_OK)
+            and (not output.exists() or os.access(output, os.W_OK))):
         raise SystemExit(f"error: can't write {output}: permission denied")
 
 

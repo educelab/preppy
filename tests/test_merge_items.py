@@ -446,3 +446,61 @@ def test_summary_uses_plurals(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert out.startswith('Merged 2 sources. The catalog in')
     assert out.rstrip().endswith('now lists 2 objects.')
+
+
+def test_source_inside_a_replaced_folder_is_refused(tmp_path):
+    # ./frag01 is the whole build, but also where object frag01 would go.
+    run = make_output_dir(tmp_path / 'frag01', 'frag01')
+    with pytest.raises(ValueError, match='would replace it'):
+        merge_items.merge_output_dirs([run], tmp_path)
+    assert (run / 'index.json').is_file()
+    assert (run / 'frag01' / 'manifest.json').is_file()
+
+
+def test_update_refuses_a_catalog_listing_an_id_twice(tmp_path):
+    catalog = make_output_dir(tmp_path / 'catalog', 'A', subdir='p1')
+    make_output_dir(catalog / 'x', 'A', subdir='p2')
+    (catalog / 'x' / 'p2').rename(catalog / 'p2')
+    tree = [json.loads((d / 'index.json').read_text())[0]
+            for d in (catalog, catalog / 'x')]
+    (catalog / 'index.json').write_text(json.dumps(tree))
+    new = make_output_dir(tmp_path / 'new', 'B')
+    with pytest.raises(ValueError, match="lists object 'A' twice"):
+        merge_items.merge_output_dirs([new], catalog, base=catalog)
+    assert (catalog / 'p1').is_dir() and (catalog / 'p2').is_dir()
+
+
+@pytest.mark.parametrize('mover_first', [True, False])
+def test_update_hands_a_folder_over_in_either_order(tmp_path, mover_first):
+    catalog = make_output_dir(tmp_path / 'catalog', 'A', subdir='X')
+    moved = make_output_dir(tmp_path / 'moved', 'A', subdir='Y')
+    other = make_output_dir(tmp_path / 'other', 'C', subdir='X')
+    sources = [moved, other] if mover_first else [other, moved]
+    merge_items.merge_output_dirs(sources, catalog, base=catalog)
+    assert json.loads((catalog / 'X' / 'manifest.json').read_text()) == {
+        'id': 'C'}
+    assert json.loads((catalog / 'Y' / 'manifest.json').read_text()) == {
+        'id': 'A'}
+
+
+def test_untitled_entry_stops_before_anything_is_copied(tmp_path):
+    catalog = make_catalog(tmp_path, ['A'])
+    (catalog / 'index.json').write_text(json.dumps(
+        [{'object': 'A', 'manifest': 'A/manifest.json'}]))
+    new = make_output_dir(tmp_path / 'new', 'B')
+    with pytest.raises(ValueError, match='a "title"'):
+        merge_items.merge_output_dirs([new], catalog, base=catalog, sort=True)
+    assert not (catalog / 'B').exists()
+
+
+def test_failed_delete_is_reported(tmp_path, monkeypatch):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+
+    def denied(path, ignore_errors=False):
+        if not ignore_errors:
+            raise PermissionError(13, 'Permission denied', str(path))
+
+    monkeypatch.setattr(merge_items.shutil, 'rmtree', denied)
+    with pytest.raises(OSError, match="couldn't be deleted.*Permission"):
+        merge_items.merge_output_dirs([], catalog, base=catalog, remove=['B'])
+    assert ids(json.loads((catalog / 'index.json').read_text())) == ['A']
