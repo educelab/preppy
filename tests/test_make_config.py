@@ -231,9 +231,16 @@ def test_rename_steps_match_what_changed():
 # --- The menu --------------------------------------------------------------
 
 def _ui(answers):
-    """A LineUI answering from ``answers``; running out of them fails."""
+    """A LineUI answering from ``answers``; running out of them fails. An
+    exception class among them is raised, e.g. KeyboardInterrupt for Ctrl-C."""
     feed = iter(answers)
-    return make_config.LineUI(input_fn=lambda _prompt: next(feed))
+
+    def read(_prompt):
+        answer = next(feed)
+        if isinstance(answer, type):
+            raise answer
+        return answer
+    return make_config.LineUI(input_fn=read)
 
 
 def _run(tmp_path, args, answers=(), config=None):
@@ -283,7 +290,7 @@ def test_menu_edits_fields_and_variants_then_saves(tmp_path):
 
 
 def test_cancel_discards_an_objects_edits(tmp_path):
-    answers = ['e', '1', '3', 'Changed', 'c', 's']
+    answers = ['e', '1', '3', 'Changed', 'c', 'n', 'c', 'y', 's']
     _, config = _run(tmp_path, _two_objects(tmp_path), answers)
     assert config[0]['title'] == 'frag01'
 
@@ -445,3 +452,174 @@ def test_invalid_group_is_listed_ungrouped_with_a_hint(tmp_path, capsys):
     config[3]['group'] = ['Naples', '']
     _run(tmp_path, [], ['q'], config)
     assert 'D (invalid group: fix it with E)' in capsys.readouterr().out
+
+
+# --- Regression tests for the menu's code review -----------------------------
+
+def _obj(object_id='a', **fields):
+    """A valid object entry, with ``fields`` changed (None leaves one out)."""
+    obj = {'id': object_id, 'title': object_id.upper(),
+           'variants': [{'suffix': 'rgb', 'obj': f'{object_id}.obj',
+                         'default': True}], **fields}
+    return {k: v for k, v in obj.items() if v is not None}
+
+
+def test_missing_required_fields_can_be_filled_in(tmp_path):
+    config = [_obj(id=None), _obj('b', title=None),
+              _obj('c', variants=[{'obj': 'c.obj'}, {'suffix': 'ir',
+                                                     'obj': 'd.obj'}])]
+    answers = ['g', 'all', 'X',
+               'e', '1', '1', 'new-id', 'a',
+               'e', '2', '3', 'B', 'a',
+               'e', '3', 'v', '2', 'ir2', '', '1', 'rgb', '', 'b', 'a', 's']
+    code, saved = _run(tmp_path, [], answers, config)
+    assert code == 0 and cb.validate_config(saved) == []
+    assert [o['id'] for o in saved] == ['new-id', 'b', 'c']
+    assert [v['suffix'] for v in saved[2]['variants']] == ['rgb', 'ir2']
+
+
+@pytest.mark.parametrize('fields, message', [
+    ({'group': 118}, '"group" must be'),
+    ({'group': ['Naples', 118]}, '"group" must be'),
+    ({'title': {'en': 'A'}}, '"title" must be text'),
+    ({'creditt': 'x'}, 'unknown field "creditt"'),
+    ({'variants': []}, 'at least one variant'),
+    ({'variants': [{'suffix': 5, 'obj': 'a.obj'}]}, '"suffix" must be text'),
+    ({'variants': [{'suffix': 'rgb'}]}, 'missing "obj"'),
+    ({'variants': [{'suffix': 'rgb', 'obj': 'a.obj', 'nodataFill': 'red'}]},
+     '"nodataFill" must be'),
+])
+def test_problems_the_menu_cannot_fix_stop_before_it(tmp_path, fields, message):
+    with pytest.raises(SystemExit) as e:
+        _run(tmp_path, [], [], [_obj(**fields)])
+    assert 'text editor' in str(e.value) and message in str(e.value)
+
+
+def test_empty_group_list_can_be_cleared(tmp_path):
+    _, saved = _run(tmp_path, [], ['e', '1', '5', '', 'a', 's'],
+                    [_obj(group=[])])
+    assert 'group' not in saved[0]
+
+
+def test_objs_already_in_the_config_are_skipped(tmp_path, capsys):
+    dirs = _two_objects(tmp_path)
+    _, first = _run(tmp_path, [*dirs, '--yes'])
+    _, again = _run(tmp_path, [*dirs, '--yes'])
+    assert again == first
+    assert 'Skipped 4 OBJ files' in capsys.readouterr().out
+
+    # A new file beside known ones keeps the variant ID it would have had.
+    _mesh(tmp_path / 'frag01' / 'frag01_pgs.obj')
+    _, more = _run(tmp_path, [*dirs, '--yes'])
+    assert more[:2] == first and len(more) == 3
+    assert [v['suffix'] for v in more[2]['variants']] == ['pgs']
+
+
+def test_changing_the_group_updates_a_proposed_name(tmp_path):
+    config = [_obj(title='P.Herc. 118, Cr. 1', group='P.Herc. 118',
+                   shortTitle='Cr. 1')]
+    _, moved = _run(tmp_path, [], ['e', '1', '5', 'Naples', 'a', 's'], config)
+    assert moved[0]['group'] == 'Naples' and 'shortTitle' not in moved[0]
+    _, cleared = _run(tmp_path, [], ['e', '1', '5', '-', 'a', 's'], config)
+    assert 'group' not in cleared[0] and 'shortTitle' not in cleared[0]
+
+
+@pytest.mark.parametrize('answers', [['g', '1', 'B', 's'],
+                                     ['e', '1', '5', 'B', 'a', 's']])
+def test_changing_the_group_keeps_a_name_set_by_hand(tmp_path, answers):
+    config = [_obj(title='Fragment 7', group='A', shortTitle='Recto')]
+    _, saved = _run(tmp_path, [], answers, config)
+    assert (saved[0]['group'], saved[0]['shortTitle']) == ('B', 'Recto')
+
+
+def test_short_title_is_not_cut_inside_a_number():
+    propose = cb.propose_short_title
+    assert propose('P.Herc. 118, Cr. 1', 'P.Herc. 11') == 'P.Herc. 118, Cr. 1'
+    assert propose('frag011', 'frag01') == 'frag011'
+    assert propose('frag01-1', 'frag01') == '1'
+
+
+def test_ungrouping_several_objects_asks_first(tmp_path):
+    config = [_obj(group='A', shortTitle='x'), _obj('b', group='B')]
+    _, kept = _run(tmp_path, [], ['g', 'all', '-', 'n', 'q'], config)
+    assert kept == config
+    _, saved = _run(tmp_path, [], ['g', 'all', '-', 'y', 's'], config)
+    assert not any('group' in o or 'shortTitle' in o for o in saved)
+
+
+def test_ctrl_c_goes_back_one_step_and_keeps_edits(tmp_path):
+    ctrl_c = KeyboardInterrupt
+    config = [_obj(), _obj('b')]
+    answers = ['e', '1', '3', 'Edited', '4', ctrl_c, 'v', '1', 'new', ctrl_c,
+               ctrl_c, 'a', 'r', ctrl_c, 'g', '1', ctrl_c, ctrl_c, 'n', 's']
+    code, saved = _run(tmp_path, [], answers, config)
+    assert code == 0 and saved[0]['title'] == 'Edited'
+    assert saved[0]['variants'] == config[0]['variants']
+    assert saved[1] == config[1]
+
+
+def test_end_of_input_stops_without_saving(tmp_path, capsys):
+    code, saved = _run(tmp_path, [], ['e', '1', '3', 'X', 'a', EOFError],
+                       [_obj()])
+    assert code == 1 and saved == [_obj()]
+    assert 'Nothing was saved' in capsys.readouterr().err
+
+
+def test_actions_need_their_letter_or_whole_word(tmp_path, capsys):
+    answers = ['edit', '1', '3', 'Edited', 'credit', '\u00b2', 'accept',
+               'save']
+    _, saved = _run(tmp_path, [], answers, [_obj()])
+    assert saved[0]['title'] == 'Edited'
+    assert capsys.readouterr().out.count('Type one of the letters') == 2
+
+
+def test_choosing_the_default_variant_can_be_backed_out(tmp_path):
+    variants = [{'suffix': 'rgb', 'obj': 'a.obj', 'default': True},
+                {'suffix': 'ir', 'obj': 'b.obj'}]
+    _, saved = _run(tmp_path, [], ['e', '1', 'v', 'd', '', 'b', 'a', 's'],
+                    [_obj(variants=variants)])
+    assert saved[0]['variants'] == variants
+
+
+def test_split_paths():
+    split = make_config._split_paths
+    assert split(r'C:\meshes\frag01 "C:\my meshes\a.obj"', windows=True) == [
+        r'C:\meshes\frag01', r'C:\my meshes\a.obj']
+    assert split(r'/a/b\ c "/d e"', windows=False) == ['/a/b c', '/d e']
+
+
+def test_failed_save_offers_another_file(tmp_path, monkeypatch, capsys):
+    write, other = make_config.manifest.write_json, tmp_path / 'other.json'
+
+    def fail_on_config(data, path):
+        if path.name == 'config.json':
+            raise OSError(28, 'No space left on device')
+        return write(data, path)
+    monkeypatch.setattr(make_config.manifest, 'write_json', fail_on_config)
+    answers = ['e', '1', '3', 'Edited', 'a', 's', '', 's', str(other)]
+    code, _ = _run(tmp_path, [], answers, [_obj()])
+    assert code == 0 and json.loads(other.read_text())[0]['title'] == 'Edited'
+    assert 'No space left' in capsys.readouterr().out
+
+
+def test_editing_keeps_a_null_background_color(tmp_path):
+    variants = [{'suffix': 'rgb', 'obj': 'a.obj', 'nodataFill': None,
+                 'default': True}]
+    config = [{**_obj(variants=variants), 'nodataFill': None}]
+    answers = ['e', '1', '11', '', 'v', '1', 'rgb', 'RGB', 'b', 'a', 's']
+    _, saved = _run(tmp_path, [], answers, config)
+    assert saved[0]['nodataFill'] is None
+    assert saved[0]['variants'][0]['nodataFill'] is None
+    assert saved[0]['variants'][0]['label'] == 'RGB'
+
+
+def test_terminal_ctrl_d_acts_like_ctrl_c():
+    pt = pytest.importorskip('prompt_toolkit')
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    with create_pipe_input() as pipe, pt.application.create_app_session(
+            input=pipe, output=DummyOutput()):
+        pipe.send_text('\x04')
+        with pytest.raises(KeyboardInterrupt):
+            make_config.TerminalUI().ask('Title')

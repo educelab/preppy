@@ -62,6 +62,9 @@ preppy-config meshes/ --yes                   # add with the proposed values and
 
 If the config file (`-o`, default `config.json`) already exists, it is opened and
 new objects are added to it; `--force` starts from an empty config instead.
+OBJ files the config already uses are skipped, so you can run the same command
+again after adding files. New files from a folder that's already in the config
+become a new object.
 
 ### The menu
 
@@ -87,12 +90,14 @@ config.json: 4 objects
   or `C` to cancel them.
 - **Group** puts several objects in one catalog group at once, and proposes each
   one's name in the group from its title, so `P.Herc. 118, Cr. 1` in group
-  `P.Herc. 118` is listed as `Cr. 1`.
+  `P.Herc. 118` is listed as `Cr. 1`. Names you set yourself are kept.
 - **Remove** objects from the config.
+- **Save** writes the config, once it has no problems, and ends. If the file
+  can't be written, it asks for another file name. **Quit** ends without saving,
+  after asking if there are unsaved changes.
 
-To back out of Edit, Group or Remove, leave the answer empty.
-- **Save** writes the config, once it has no problems, and ends. **Quit** ends
-  without saving, after asking if there are unsaved changes.
+To back out of any question, press Ctrl-C: it goes back to the menu you came
+from and keeps your other changes.
 
 In a terminal, each answer starts with the current value already filled in:
 press Enter to keep it, edit it first, or delete it to leave an optional field
@@ -147,8 +152,9 @@ Before opening the menu, `preppy-config`:
 - warns about any OBJ whose material (`.mtl`) or texture file is missing, since
   preppy will fail on it until it's fixed;
 - stops if the config file can't be written there, so you don't lose your work;
-- notes any problems in an existing config file; fix them from the menu before
-  saving.
+- stops if an existing config file has problems the menu can't fix, such as a
+  misspelled field; fix those in a text editor first;
+- notes any other problems in it, which you can fix from the menu before saving.
 
 IDs may only use letters, digits, `.`, `_` and `-`. Object IDs and variant IDs
 within an object must be unique even ignoring capitalization: `ir` and `IR`

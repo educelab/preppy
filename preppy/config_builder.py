@@ -213,7 +213,8 @@ def _first_use(seen: Dict[str, Tuple[int, str]], name: str,
     return first if first[0] != index else None
 
 
-def _check_fill(where: str, entry: Mapping) -> List[str]:
+def check_fill(where: str, entry: Mapping) -> List[str]:
+    """The problem with an entry's ``nodataFill``, if any, as a list."""
     fill = entry.get('nodataFill')
     if fill is None:
         return []
@@ -265,7 +266,7 @@ def validate_config(config) -> List[str]:
                                     or not obj['shortTitle']):
             errors.append(f'{where}: "shortTitle" must be non-empty text; '
                           f'leave it out to list the object by its title')
-        errors += _check_fill(where, obj)
+        errors += check_fill(where, obj)
 
         prefix = object_prefix(obj)
         if is_url_safe(prefix) and (first := _first_use(prefixes, prefix, i)):
@@ -304,7 +305,7 @@ def _validate_variants(where: str, variants: list) -> List[str]:
                              'case on macOS and Windows)'))
         if not isinstance(var.get('obj'), str) or not var['obj']:
             errors.append(f'{vwhere}: missing "obj" (the OBJ file path)')
-        errors += _check_fill(vwhere, var)
+        errors += check_fill(vwhere, var)
         defaults += var.get('default') is True
     if defaults > 1:
         errors.append(f'{where}: more than one variant is marked default')
@@ -323,10 +324,12 @@ GROUP_SEP = '>'
 
 
 def _ordered(entry: Mapping, order: Sequence[str]) -> Dict:
-    """``entry`` with known keys in ``order``, then any others; None dropped."""
+    """``entry`` with known keys in ``order``, then any others. None is dropped,
+    except for ``nodataFill``, where it turns off an inherited color."""
     keys = [k for k in order if k in entry]
     keys += [k for k in entry if k not in order]
-    return {k: entry[k] for k in keys if entry[k] is not None}
+    return {k: entry[k] for k in keys
+            if entry[k] is not None or k == 'nodataFill'}
 
 
 def ordered_object(obj: Mapping) -> Dict:
@@ -367,9 +370,11 @@ def propose_short_title(title: str, group) -> str:
     if group:
         inner = group if isinstance(group, str) else group[-1]
         if title.startswith(inner):
-            rest = title[len(inner):].lstrip(' ,;:-/\u2013\u2014')
-            if rest:
-                return rest
+            rest = title[len(inner):]
+            name = rest.lstrip(' ,;:-/\u2013\u2014')
+            # Without a separator, "P.Herc. 11" would cut "P.Herc. 118" short.
+            if name and name != rest:
+                return name
     return title
 
 

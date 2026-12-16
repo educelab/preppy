@@ -11,16 +11,19 @@ completion and checkbox lists.
 """
 
 import argparse
+import contextlib
 import copy
 import importlib.util
 import json
 import os
+import re
 import shlex
 import sys
 import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Sequence
+from typing import (Callable, Dict, List, Mapping, Optional, Sequence, Set,
+                    Union)
 
 from preppy import config_builder as cb
 from preppy import manifest
@@ -63,7 +66,8 @@ class LineUI:
     """
 
     hint = (f'Press Enter to keep the value in [brackets], or type "{CLEAR}" '
-            f'to clear an optional field.')
+            f'to clear an optional field. Ctrl-C goes back.')
+    clear_how = f'type "{CLEAR}"'
 
     def __init__(self, input_fn: Callable[[str], str] = input):
         self.input_fn = input_fn
@@ -112,7 +116,8 @@ class TerminalUI(LineUI):
     a checkbox list."""
 
     hint = ('Enter keeps the value shown; edit it first to change it, or '
-            'delete it to clear an optional field.')
+            'delete it to clear an optional field. Ctrl-C goes back.')
+    clear_how = 'delete the text'
 
     def _read(self, label, default, completions):
         from prompt_toolkit import prompt
@@ -121,7 +126,10 @@ class TerminalUI(LineUI):
                                    match_middle=True)
                      if completions else None)
         message = label if label.endswith(' ') else f'{label}: '
-        return prompt(message, default=default or '', completer=completer)
+        try:
+            return prompt(message, default=default or '', completer=completer)
+        except EOFError:  # Ctrl-D: go back, like Ctrl-C
+            raise KeyboardInterrupt from None
 
     def pick_many(self, title, options):
         return _checkbox_list(f'{title} [Space selects, Enter accepts]:',
@@ -171,7 +179,7 @@ def _parse_picks(value: str, count: int) -> List[int]:
     picks = []
     for part in value.replace(' ', '').split(','):
         first, _, last = part.partition('-')
-        if not first.isdigit() or (last and not last.isdigit()):
+        if not first.isdecimal() or (last and not last.isdecimal()):
             raise ValueError('Enter numbers such as 1,3-5, or "all".')
         lo, hi = int(first), int(last or first)
         if not 1 <= lo <= hi <= count:
@@ -183,29 +191,59 @@ def _parse_picks(value: str, count: int) -> List[int]:
 def _number(count: int) -> Callable[[str], int]:
     """Converter: a number from 1 to ``count``, as a 0-based index."""
     def convert(value: str) -> int:
-        if not value.isdigit() or not 1 <= int(value) <= count:
+        if not value.isdecimal() or not 1 <= int(value) <= count:
             raise ValueError(f'Enter a number from 1 to {count}.')
         return int(value) - 1
     return convert
 
 
-def _choice(letters: str, numbers: bool = False) -> Callable[[str], str]:
-    """Converter: one of a menu's ``letters``, or with ``numbers`` an item
-    number (returned as typed)."""
-    def convert(value: str) -> str:
-        value = value.strip().lower()
-        if numbers and value.isdigit():
-            return value
-        if value[:1] and value[0] in letters:
-            return value[0]
+def _choice(actions: str, count: int = 0
+            ) -> Callable[[str], Union[str, int]]:
+    """Converter: one of a menu's ``actions`` (space-separated words), typed
+    whole or as its first letter, which is returned. With ``count``, also an
+    item number, returned as a 0-based index."""
+    def convert(value: str) -> Union[str, int]:
+        value = value.lower()
+        if count and value.isdecimal():
+            return _number(count)(value)
+        for action in actions.split():
+            if value in (action, action[0]):
+                return action[0]
         raise ValueError('Type one of the letters in brackets'
-                         + (', or a number.' if numbers else '.'))
+                         + (', or a number.' if count else '.'))
     return convert
+
+
+def _menu_choice(ui: LineUI, prompt: str, convert: Callable, back: str):
+    """The answer to a menu; Ctrl-C counts as ``back``, its way out."""
+    try:
+        return ui.ask(prompt, convert=convert)
+    except KeyboardInterrupt:
+        print()
+        return back
+
+
+@contextlib.contextmanager
+def _ctrl_c_goes_back():
+    """Return to the current menu when Ctrl-C is pressed at a question."""
+    try:
+        yield
+    except KeyboardInterrupt:
+        print('\nCancelled.')
 
 
 def _yes(ui: LineUI, question: str) -> bool:
     return ui.ask(f'{question} (y/N)? ', convert=lambda v: v.lower()) in (
         'y', 'yes')
+
+
+def _split_paths(text: str, windows: bool = os.name == 'nt') -> List[str]:
+    """Typed paths, split at spaces outside quotes. On Windows a backslash
+    separates folders, so it can't escape a space as it does elsewhere."""
+    if not windows:
+        return shlex.split(text)
+    return [quoted or bare
+            for quoted, bare in re.findall(r'"([^"]*)"|(\S+)', text)]
 
 
 def _url_safe(taken: Dict[str, str], what: str,
@@ -275,12 +313,18 @@ class Session:
                 if name}
 
     def known_groups(self) -> List[str]:
-        return list(dict.fromkeys(cb.format_group(e.obj['group'])
-                                  for e in self.entries if e.obj.get('group')))
+        return list(dict.fromkeys(
+            cb.format_group(e.obj['group']) for e in self.entries
+            if e.obj.get('group') and _group_ok(e.obj)))
+
+    def obj_files(self) -> Set[Path]:
+        """Every OBJ file the config already uses."""
+        return {(self.data_root / v['obj']).resolve()
+                for e in self.entries for v in e.obj['variants']}
 
     def add_objs(self, inputs: Sequence[str]) -> int:
-        """Add the OBJ files in ``inputs`` as new objects with proposed
-        values; returns how many objects were added."""
+        """Add the OBJ files in ``inputs`` that aren't in the config yet, as
+        new objects with proposed values; returns how many were added."""
         groups = _find_objs(inputs, self, self.data_root)
         taken = self.taken()
         for proposed_id, members in groups.items():
@@ -295,7 +339,8 @@ class Session:
 
 def load(path: Path, *, force: bool = False) -> List[Entry]:
     """The objects in the config at ``path`` (none if it doesn't exist or
-    ``force``). Problems the menu can fix are reported, not refused."""
+    ``force``). Problems the menu can fix are reported; a file with any other
+    is refused, so nobody edits a config they then can't save."""
     if force or not path.exists():
         return []
     try:
@@ -311,6 +356,11 @@ def load(path: Path, *, force: bool = False) -> List[Entry]:
         raise SystemExit(f"error: can't open {path}: it should be a list of "
                          'objects, each with a list of variants. Fix it in a '
                          'text editor, or use --force to start over.')
+    problems = _file_only_problems(config)
+    if problems:
+        raise SystemExit(f"error: can't open {path}: fix these in a text "
+                         'editor first, or use --force to start over:\n  '
+                         + '\n  '.join(problems))
     errors = cb.validate_config(config) if config else []
     if errors:
         _warn(f'Note: {path} has problems to fix before it can be saved:\n  '
@@ -318,13 +368,59 @@ def load(path: Path, *, force: bool = False) -> List[Entry]:
     return [Entry(dict(o), copy.deepcopy(dict(o))) for o in config]
 
 
+def _file_only_problems(config: Sequence[Mapping]) -> List[str]:
+    """Problems the menu has no way to fix: unknown fields, values of the
+    wrong type, and missing variants or OBJ paths."""
+    problems = []
+
+    def check_text(where, entry, keys):
+        problems.extend(f'{where}: "{k}" must be text in quotes' for k in keys
+                        if not isinstance(entry.get(k), (str, type(None))))
+
+    for i, obj in enumerate(config, 1):
+        where = f'object {i} ({_id(obj)})'
+        problems += [f'{where}: unknown field "{k}"'
+                     for k in obj if k not in cb.OBJECT_KEYS]
+        check_text(where, obj, ('id', 'prefix', 'title', 'shortTitle'))
+        group = obj.get('group')
+        if not isinstance(group, (str, type(None))) and not (
+                isinstance(group, list)
+                and all(isinstance(t, str) for t in group)):
+            problems.append(f'{where}: "group" must be a title or a list of '
+                            'titles, in quotes')
+        if not obj['variants']:
+            problems.append(f'{where}: needs at least one variant')
+        for j, var in enumerate(obj['variants'], 1):
+            vwhere = f'{where}, variant {j}'
+            problems += [f'{vwhere}: unknown field "{k}"'
+                         for k in var if k not in cb.VARIANT_KEYS]
+            check_text(vwhere, var, ('suffix', 'label'))
+            if not isinstance(var.get('obj'), str) or not var['obj']:
+                problems.append(f'{vwhere}: missing "obj" (the OBJ file path)')
+            problems += cb.check_fill(vwhere, var)
+    return problems
+
+
 def _find_objs(inputs: Sequence[str], session: Session,
                data_root: Path) -> Dict:
-    """The OBJs in ``inputs`` grouped into objects, after reporting problems.
-    Raises ``ValueError`` when an input can't be used."""
+    """The OBJs in ``inputs`` that aren't in the config yet, grouped into
+    objects, after reporting problems. Raises ``ValueError`` when an input
+    can't be used."""
     objs = cb.expand_inputs(inputs)
     if not objs:
         raise ValueError('no OBJ files found in ' + ', '.join(inputs))
+    # Group before leaving any out, so new files get the same variant IDs.
+    used = session.obj_files()
+    groups = {i: [m for m in members if m['path'] not in used]
+              for i, members in cb.group_objs(objs, session.group_by,
+                                              session.separator).items()}
+    groups = {i: members for i, members in groups.items() if members}
+    skipped = sum(o in used for o in objs)
+    if skipped:
+        print(f'Skipped {_count(skipped, "OBJ file")} already in the config.')
+    objs = [o for o in objs if o not in used]
+    if not objs:
+        return {}
     problems = [p for obj in objs for p in cb.check_obj(obj)]
     if problems:
         _warn("Warning: preppy will fail on these files until they're fixed:")
@@ -336,24 +432,33 @@ def _find_objs(inputs: Sequence[str], session: Session,
               f'{"is" if one else "are"} outside {data_root}, so '
               f'{"its full path is" if one else "their full paths are"} '
               'written to the config.')
-    groups = cb.group_objs(objs, session.group_by, session.separator)
-    print(f'Found {_count(len(objs), "OBJ file")} in '
+    print(f'Found {_count(len(objs), "new OBJ file")} in '
           f'{_count(len(groups), "object")}.')
     return groups
 
 
-def save(session: Session) -> bool:
-    """Write the config if it's valid; returns whether it was written."""
+def save(session: Session, ui: Optional[LineUI] = None) -> bool:
+    """Write the config if it's valid; returns whether it was written. With a
+    ``ui``, offers another file name when the file can't be written."""
     errors = cb.validate_config(session.config)
     if errors:
         print('The config has problems, so it was not saved:\n  '
               + '\n  '.join(errors))
         return False
-    try:
-        manifest.write_json(session.config, session.path)
-    except OSError as e:
-        print(f"Can't write {session.path} ({e.strerror}).")
-        return False
+    while True:
+        try:
+            manifest.write_json(session.config, session.path)
+            break
+        except OSError as e:
+            print(f"Can't write {session.path} ({e.strerror or e}).")
+        other = ui.ask('Save to another file (leave empty to go back)'
+                       ) if ui else None
+        if not other:
+            return False
+        other = Path(other).expanduser()
+        if other.exists() and not _yes(ui, f'Replace {other}'):
+            return False
+        session.path = other
     session.changed = False
     root = (f' --data-root {session.data_root}'
             if session.data_root != Path.cwd() else '')
@@ -364,6 +469,31 @@ def save(session: Session) -> bool:
 
 
 # --- Main menu ----------------------------------------------------------------
+
+def _id(obj: Mapping) -> str:
+    return str(obj.get('id') or '?')
+
+
+def _short_title(obj: Mapping, group) -> Optional[str]:
+    """The name proposed for ``obj`` in ``group``; None when that's its title."""
+    title = obj.get('title') or ''
+    short = cb.propose_short_title(title, group)
+    return None if short == title else short
+
+
+def _regroup(obj: Dict, group) -> None:
+    """Put ``obj`` in ``group``, or in none. Its name in the group is proposed
+    again from its title, unless the name was set by hand."""
+    old, name = obj.get('group'), obj.get('shortTitle')
+    if old == group or (group and cb.format_group(old)
+                        == cb.format_group(group)):
+        return
+    _set(obj, 'group', group)
+    if not group:
+        obj.pop('shortTitle', None)
+    elif not name or name == _short_title(obj, old):
+        _set(obj, 'shortTitle', _short_title(obj, group))
+
 
 def _listing_name(obj: Mapping) -> str:
     """How an object is listed on the website: ``P.Herc. 118 > Cr. 1``."""
@@ -421,7 +551,7 @@ def show_objects(session: Session) -> None:
     # Numbers get a column of their own, so indentation shows only depth;
     # IDs are padded so names line up at every depth.
     gutter = len(f'{len(session.entries)})')
-    width = max(len(pad) + len(str(session.entries[i].obj.get('id', '')))
+    width = max(len(pad) + len(_id(session.entries[i].obj))
                 for pad, i in rows if isinstance(i, int))
     number = 0
     for pad, item in rows:
@@ -435,7 +565,7 @@ def show_objects(session: Session) -> None:
             name += ' (invalid group: fix it with E)'
         variants = _count(len(obj.get('variants') or []), 'variant')
         print(f'  {f"{number})":>{gutter}} {pad}'
-              f'{str(obj.get("id", "?")):<{width - len(pad)}}  {name}  '
+              f'{_id(obj):<{width - len(pad)}}  {name}  '
               f'({variants})')
 
 
@@ -445,28 +575,21 @@ def menu(session: Session, ui: LineUI) -> bool:
     print(ui.hint)
     while True:
         show_objects(session)
-        action = ui.ask(MAIN_MENU, convert=_choice('aegrsq'))
-        if action is None:
-            continue
-        if action == 'a':
-            _menu_add(session, ui)
-        elif action == 'e' and session.entries:
-            n = ui.ask(f'Object to edit [1-{len(session.entries)}]',
-                       convert=_number(len(session.entries)))
-            if n is not None:
-                edit_object(session, display_order(session)[n], ui)
-        elif action == 'g' and session.entries:
-            group_objects(session, ui)
-        elif action == 'r' and session.entries:
-            _menu_remove(session, ui)
-        elif action == 's':
-            if save(session):
-                return True
-        elif action == 'q':
+        action = _menu_choice(ui, MAIN_MENU,
+                              _choice('add edit group remove save quit'), 'q')
+        if action == 'q':
             if not session.changed or _yes(ui, 'Quit without saving'):
                 return False
-        elif action in 'egr':
+        elif action in ('e', 'g', 'r') and not session.entries:
             print('There are no objects yet: add OBJ files with A.')
+        elif action == 's':
+            with _ctrl_c_goes_back():
+                if save(session, ui):
+                    return True
+        elif action:
+            with _ctrl_c_goes_back():
+                {'a': _menu_add, 'e': _menu_edit, 'g': group_objects,
+                 'r': _menu_remove}[action](session, ui)
 
 
 def _menu_add(session: Session, ui: LineUI) -> None:
@@ -474,12 +597,20 @@ def _menu_add(session: Session, ui: LineUI) -> None:
     if not text:
         return
     try:
-        added = session.add_objs(shlex.split(text))
+        added = session.add_objs(_split_paths(text))
     except ValueError as e:
         print("Can't add these:\n  " + str(e).replace('\n', '\n  '))
         return
-    print(f'Added {_count(added, "object")} with proposed values. Edit them '
-          'with E.')
+    if added:
+        print(f'Added {_count(added, "object")} with proposed values. Edit '
+              f'{"it" if added == 1 else "them"} with E.')
+
+
+def _menu_edit(session: Session, ui: LineUI) -> None:
+    n = ui.ask(f'Object to edit [1-{len(session.entries)}]',
+               convert=_number(len(session.entries)))
+    if n is not None:
+        edit_object(session, display_order(session)[n], ui)
 
 
 def _pick_objects(session: Session, ui: LineUI, title: str) -> List[int]:
@@ -494,7 +625,7 @@ def _menu_remove(session: Session, ui: LineUI) -> None:
     picked = _pick_objects(session, ui, 'Objects to remove from the config')
     if not picked:
         return
-    names = ', '.join(session.entries[i].obj.get('id', '?') for i in picked)
+    names = ', '.join(_id(session.entries[i].obj) for i in picked)
     if _yes(ui, f'Remove {names}'):
         session.entries = [e for i, e in enumerate(session.entries)
                            if i not in picked]
@@ -503,7 +634,7 @@ def _menu_remove(session: Session, ui: LineUI) -> None:
 
 
 def _summary(obj: Mapping) -> str:
-    return f'{obj.get("id", "?")}: {_listing_name(obj)}'
+    return f'{_id(obj)}: {_listing_name(obj)}'
 
 
 def group_objects(session: Session, ui: LineUI) -> None:
@@ -512,24 +643,21 @@ def group_objects(session: Session, ui: LineUI) -> None:
     picked = _pick_objects(session, ui, 'Objects to put in one catalog group')
     if not picked:
         return
-    first = session.entries[picked[0]].obj
-    text = ui.ask(f'Catalog group (nest with "{cb.GROUP_SEP}"; leave empty to '
-                  f'list them ungrouped)',
-                  cb.format_group(first.get('group'))
+    objs = [session.entries[i].obj for i in picked]
+    text = ui.ask(f'Catalog group (nest with "{cb.GROUP_SEP}"; '
+                  f'{ui.clear_how} to list them ungrouped)',
+                  cb.format_group(objs[0].get('group'))
                   or session.defaults.get('group'),
                   convert=_group_text, completions=session.known_groups())
-    group = cb.parse_group(text)
-    for i in picked:
-        obj = session.entries[i].obj
-        same = cb.format_group(obj.get('group')) == text
-        _set(obj, 'group', group)
-        if not group:
-            obj.pop('shortTitle', None)
-        elif not same:
-            short = cb.propose_short_title(obj['title'], group)
-            _set(obj, 'shortTitle', None if short == obj['title'] else short)
+    grouped = sum(bool(o.get('group')) for o in objs)
+    if not text and not (grouped and _yes(
+            ui, f'Take {_count(grouped, "object")} out of '
+                f'{"its group" if grouped == 1 else "their groups"}')):
+        return
+    for i, obj in zip(picked, objs):
+        _regroup(obj, cb.parse_group(text))
         session.entries[i].obj = cb.ordered_object(obj)
-        print(f'  {obj["id"]}: {_listing_name(session.entries[i].obj)}')
+        print(f'  {_summary(obj)}')
     session.changed = True
 
 
@@ -559,18 +687,20 @@ def _shown(obj: Mapping, key: str) -> str:
     """A field's value as the editor shows it."""
     value = obj.get(key)
     if key == 'prefix' and not value:
-        return f'{obj.get("id", "")} (same as the ID)'
+        return f'{_id(obj)} (same as the ID)'
     if key == 'group':
         return cb.format_group(value) or '-'
     if key == 'shortTitle' and not value and obj.get('group'):
         return f'{obj.get("title", "")} (same as the title)'
+    if key == 'nodataFill' and key in obj and value is None:
+        return 'off (null in the file)'
     if isinstance(value, Mapping):
         return '(a translation per language; edit it in the file)'
     return str(value) if value else '-'
 
 
 def show_object(obj: Mapping) -> None:
-    _heading(f'Editing {obj.get("id", "?")}')
+    _heading(f'Editing {_id(obj)}')
     width = max(len(label) for _, label, _, _ in FIELDS)
     for n, (key, label, _, _) in enumerate(FIELDS, 1):
         print(f'  {n:>2}) {label:<{width}}  {_shown(obj, key)}')
@@ -580,11 +710,11 @@ def show_object(obj: Mapping) -> None:
 
 def _show_variants(obj: Mapping) -> None:
     variants = obj.get('variants') or []
-    sw = max((len(v.get('suffix', '')) for v in variants), default=0)
+    sw = max((len(v.get('suffix') or '?') for v in variants), default=0)
     lw = max((len(v.get('label') or '-') for v in variants), default=0)
     for n, v in enumerate(variants, 1):
         mark = '*' if v.get('default') else ' '
-        print(f'  {n:>2}) [{mark}] {v.get("suffix", ""):<{sw}}  '
+        print(f'  {n:>2}) [{mark}] {v.get("suffix") or "?":<{sw}}  '
               f'{v.get("label") or "-":<{lw}}  {v.get("obj", "")}')
 
 
@@ -596,13 +726,15 @@ def edit_object(session: Session, index: int, ui: LineUI) -> None:
               f'[C]ancel? ')
     while True:
         show_object(obj)
-        action = ui.ask(prompt, convert=_choice('vac', numbers=True))
-        if action is None:
-            continue
+        action = _menu_choice(ui, prompt,
+                              _choice('variants accept cancel', len(FIELDS)),
+                              'c')
         if action == 'c':
-            print('Discarded your changes to this object.')
-            return
-        if action == 'a':
+            if obj == entry.obj:
+                return
+            if _yes(ui, 'Discard your changes to this object'):
+                return
+        elif action == 'a':
             trial = [obj if i == index else e.obj
                      for i, e in enumerate(session.entries)]
             errors = [e for e in cb.validate_config(trial)
@@ -614,12 +746,11 @@ def edit_object(session: Session, index: int, ui: LineUI) -> None:
                 entry.obj = cb.ordered_object(obj)
                 session.changed = True
             return
-        if action == 'v':
+        elif action == 'v':
             _edit_variants(obj, entry.original, ui)
-        elif int(action) - 1 in range(len(FIELDS)):
-            _edit_field(session, index, obj, FIELDS[int(action) - 1], ui)
-        else:
-            print(f'Enter a field number from 1 to {len(FIELDS)}.')
+        elif action is not None:
+            with _ctrl_c_goes_back():
+                _edit_field(session, index, obj, FIELDS[action], ui)
 
 
 def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
@@ -641,7 +772,7 @@ def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
         convert, completions = _group_text, session.known_groups()
         default = cb.format_group(current)
     elif key == 'shortTitle':
-        default = current or (cb.propose_short_title(obj['title'],
+        default = current or (cb.propose_short_title(obj.get('title') or '',
                                                      obj.get('group'))
                               if obj.get('group') else None)
     elif key == 'nodataFill':
@@ -650,8 +781,11 @@ def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
     value = ui.ask(message, default, required=required, convert=convert,
                    completions=completions)
     if key == 'group':
-        value = cb.parse_group(value)
-    if key == 'prefix' and value == obj['id']:
+        _regroup(obj, cb.parse_group(value))
+        return
+    if key == 'nodataFill' and value is None and current is None:
+        return  # keep a null, which isn't the same as no color set
+    if key == 'prefix' and value == obj.get('id'):
         value = None  # the same as the ID: no prefix needed
     if key == 'shortTitle' and value == obj.get('title'):
         value = None
@@ -670,10 +804,11 @@ def _set(d: Dict, key: str, value) -> None:
 
 def _note_rename(original: Optional[Mapping], obj: Mapping) -> None:
     """For an object loaded from the file, say what its new ID or output
-    folder changes. A new object hasn't been built, so nothing changes."""
-    if original is None:
+    folder changes. An object that is new or had no ID hasn't been built, so
+    nothing changes."""
+    if original is None or not original.get('id'):
         return
-    old_id, new_id = original['id'], obj['id']
+    old_id, new_id = original['id'], obj.get('id')
     old_folder = manifest.object_prefix(original)
     new_folder = manifest.object_prefix(obj)
     changes = []
@@ -716,49 +851,59 @@ def _edit_variants(obj: Dict, original: Optional[Mapping], ui: LineUI):
     prompt = (f'Variant to edit [1-{len(variants)}], [D]efault (which opens '
               f'first), or [B]ack? ')
     while True:
-        _heading(f'Variants of {obj["id"]} (* opens first)')
+        _heading(f'Variants of {_id(obj)} (* opens first)')
         _show_variants(obj)
-        action = ui.ask(prompt, convert=_choice('db', numbers=True))
-        if action is None:
-            continue
+        action = _menu_choice(ui, prompt,
+                              _choice('default back', len(variants)), 'b')
         if action == 'b':
             return
-        if action == 'd':
-            if len(variants) == 1:
-                print('It has only one variant, which opens first.')
-                continue
-            pick = ui.ask(f'Variant that opens first [1-{len(variants)}]',
-                          required=True, convert=_number(len(variants)))
-            for n, v in enumerate(variants):
-                _set(v, 'default', n == pick or None)
-                variants[n] = cb.ordered_variant(v)
-            continue
-        n = int(action) - 1
-        if n not in range(len(variants)):
-            print(f'Enter a variant number from 1 to {len(variants)}.')
-            continue
-        var = variants[n]
-        taken = {cb.name_key(v['suffix']): v['suffix']
-                 for i, v in enumerate(variants) if i != n}
-        var['suffix'] = ui.ask('Variant ID (used in file names and links)',
-                               var['suffix'], required=True,
-                               convert=_url_safe(taken, 'Variant ID',
-                                                 'in this object'))
-        _set(var, 'label', ui.ask("Variant name (shown in the viewer's "
-                                  "switcher)", var.get('label')))
-        variants[n] = cb.ordered_variant(var)
-        old = before[n].get('suffix') if n < len(before) else None
-        if old and old != var['suffix']:
-            folder = manifest.object_prefix(obj)
-            print(f"  Note: this changes the variant's\n"
-                  f'    - files: {folder}_{old}.* -> {folder}_{var["suffix"]}.*\n'
-                  f'    - viewer links: &variant={old} -> '
-                  f'&variant={var["suffix"]}\n'
-                  f'  After rebuilding, preppy --prune removes the old files '
-                  f'(unless you\n'
-                  f'  build with --no-hash-names). To update a catalog, merge '
-                  f'the rebuilt\n'
-                  f'  output into it with preppy-merge-items --update.')
+        with _ctrl_c_goes_back():
+            if action == 'd':
+                _pick_default(variants, ui)
+            elif action is not None:
+                old = (before[action].get('suffix')
+                       if action < len(before) else None)
+                _edit_variant(obj, action, old, ui)
+
+
+def _pick_default(variants: List[Dict], ui: LineUI) -> None:
+    if len(variants) < 2:
+        print('It has only one variant, which opens first.')
+        return
+    pick = ui.ask(f'Variant that opens first [1-{len(variants)}]',
+                  convert=_number(len(variants)))
+    if pick is None:
+        return
+    for n, v in enumerate(variants):
+        _set(v, 'default', n == pick or None)
+        variants[n] = cb.ordered_variant(v)
+
+
+def _edit_variant(obj: Dict, n: int, old: Optional[str], ui: LineUI) -> None:
+    """Ask for variant ``n``'s ID and name. ``old`` is the ID it was loaded
+    with, for the rename note."""
+    variants = obj['variants']
+    var = variants[n]
+    taken = {cb.name_key(v['suffix']): v['suffix']
+             for i, v in enumerate(variants) if i != n and v.get('suffix')}
+    suffix = ui.ask('Variant ID (used in file names and links)',
+                    var.get('suffix'), required=True,
+                    convert=_url_safe(taken, 'Variant ID', 'in this object'))
+    label = ui.ask("Variant name (shown in the viewer's switcher)",
+                   var.get('label'))
+    var['suffix'] = suffix
+    _set(var, 'label', label)
+    variants[n] = cb.ordered_variant(var)
+    if old and old != suffix:
+        folder = manifest.object_prefix(obj)
+        print(f"  Note: this changes the variant's\n"
+              f'    - files: {folder}_{old}.* -> {folder}_{suffix}.*\n'
+              f'    - viewer links: &variant={old} -> &variant={suffix}\n'
+              f'  After rebuilding, preppy --prune removes the old files '
+              f'(unless you\n'
+              f'  build with --no-hash-names). To update a catalog, merge the '
+              f'rebuilt\n'
+              f'  output into it with preppy-merge-items --update.')
 
 
 # --- Command line -------------------------------------------------------------------
@@ -778,7 +923,8 @@ catalog groups, remove them, and save.''',
         epilog=EXAMPLES)
     parser.add_argument('inputs', nargs='*', metavar='OBJ',
                         help='OBJ files, or folders to search for OBJ files, '
-                             'to add as new objects')
+                             'to add as new objects. Files already in the '
+                             'config are skipped')
     parser.add_argument('-o', '--output', default='config.json', metavar='FILE',
                         help='Config file to open and save (default: '
                              'config.json)')
