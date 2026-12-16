@@ -99,7 +99,8 @@ config.json: 4 objects
   after asking if there are unsaved changes.
 
 To back out of any question, press Ctrl-C: it goes back to the menu you came
-from and keeps your other changes.
+from and keeps your other changes. In a menu, Ctrl-C leaves it: you're asked
+first if that would lose changes, and pressing Ctrl-C again means yes.
 
 In a terminal, each answer starts with the current value already filled in:
 press Enter to keep it, edit it first, or delete it to leave an optional field

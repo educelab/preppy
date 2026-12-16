@@ -234,10 +234,11 @@ def _ctrl_c_goes_back():
         print('\nCancelled.')
 
 
-def _yes(ui: LineUI, question: str) -> bool:
-    """Ask a yes/no question; Ctrl-C counts as no."""
-    return _menu_choice(ui, f'{question} (y/N)? ', str.lower, 'n') in (
-        'y', 'yes')
+def _yes(ui: LineUI, question: str, *, leaving: bool = False) -> bool:
+    """Ask a yes/no question. Ctrl-C counts as no, or as yes when the question
+    is about ``leaving``: there, a second Ctrl-C means the user is sure."""
+    return _menu_choice(ui, f'{question} (y/N)? ', str.lower,
+                        'y' if leaving else 'n') in ('y', 'yes')
 
 
 def _split_paths(text: str, windows: bool = os.name == 'nt') -> List[str]:
@@ -622,7 +623,8 @@ def menu(session: Session, ui: LineUI) -> bool:
         action = _menu_choice(ui, MAIN_MENU,
                               _choice('add edit group remove save quit'), 'q')
         if action == 'q':
-            if not session.changed or _yes(ui, 'Quit without saving'):
+            if not session.changed or _yes(
+                    ui, 'Quit without saving', leaving=True):
                 return False
         elif action in ('e', 'g', 'r') and not session.entries:
             print('There are no objects yet: add OBJ files with A.')
@@ -777,7 +779,7 @@ def edit_object(session: Session, index: int, ui: LineUI) -> None:
         if action == 'c':
             if obj == entry.obj:
                 return
-            if _yes(ui, 'Discard your changes to this object'):
+            if _yes(ui, 'Discard your changes to this object', leaving=True):
                 return
         elif action == 'a':
             trial = [obj if i == index else e.obj

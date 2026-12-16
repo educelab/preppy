@@ -716,11 +716,25 @@ def test_removed_file_can_be_added_back(tmp_path):
     assert _suffixes(saved[0]) == ['rgb', 'ir']
 
 
-def test_ctrl_c_at_a_yes_no_question_keeps_the_edits(tmp_path):
-    answers = ['e', '1', '3', 'Edited', 'c', KeyboardInterrupt, 'a',
-               'q', KeyboardInterrupt, 's']
-    code, saved = _run(tmp_path, [], answers, [_obj()])
-    assert code == 0 and saved[0]['title'] == 'Edited'
+def test_second_ctrl_c_leaves_without_the_changes(tmp_path):
+    ctrl_c = KeyboardInterrupt
+    # Out of the editor, dropping only that object's edits...
+    answers = ['e', '1', '3', 'Kept', 'a', 'e', '1', '3', 'Dropped',
+               ctrl_c, ctrl_c, 's']
+    _, saved = _run(tmp_path, [], answers, [_obj()])
+    assert saved[0]['title'] == 'Kept'
+    # ...and out of the program.
+    code, saved = _run(tmp_path, [], ['e', '1', '3', 'Dropped', 'a',
+                                      ctrl_c, ctrl_c], [_obj()])
+    assert code == 0 and saved == [_obj()]
+
+
+def test_ctrl_c_at_a_question_about_an_action_means_no(tmp_path):
+    config = [_obj(group='A'), _obj('b')]
+    answers = ['r', '1', KeyboardInterrupt, 'g', '1', '-', KeyboardInterrupt,
+               's']
+    _, saved = _run(tmp_path, [], answers, config)
+    assert sorted(saved, key=lambda o: o['id']) == config
 
 
 @pytest.mark.parametrize('short, expected', [
