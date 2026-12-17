@@ -142,8 +142,9 @@ was made, so check it for each variant.
 New objects get `--catalog-group`, `--credit`, `--date`, `--nodata-fill` and
 `--units` when you pass them; preppy assumes `cm` when the units are left out.
 Files added to an existing object get the credit, date and background color you
-pass. Translated titles (`titles`) aren't in the menu; add them to the file by
-hand, see the [schema](templates/prep-models.schema.json).
+pass, but keep the object's units: you're warned if you pass different ones.
+Translated titles (`titles`) aren't in the menu; add them to the file by hand,
+see the [schema](templates/prep-models.schema.json).
 
 ### Changing a config you've already built
 
@@ -280,7 +281,8 @@ the output folder and the `index.json` catalogs are merged:
 preppy-merge-items run1/ run2/ run3/ -o catalog/
 ```
 
-The object ID is the merge key, and groups with the same title merge into one.
+The object ID is the merge key, and groups with the same title merge into one,
+keeping any fields you added to them by hand.
 Relative `manifest`/`thumb` URIs are preserved by keeping each object's folder
 name. Duplicate IDs across sources are an error — pass `--overwrite` to keep the
 last source's copy. Two objects can't share a folder, even one whose name

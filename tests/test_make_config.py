@@ -1082,3 +1082,29 @@ def test_removing_an_object_shows_its_cleanup(tmp_path, capsys):
     _run(tmp_path, [], ['r', '2', 'y', 's'], [_obj(), _obj('b')])
     out = capsys.readouterr().out
     assert 'delete from your output: b/' in out and '--remove b' in out
+
+
+def test_null_fields_are_the_same_as_absent_ones(tmp_path):
+    config = [_obj('a', title='a', credit='UK'),
+              {**_obj('b', title='b'), 'credit': None, 'nodataFill': None}]
+    _, saved = _run(tmp_path, [], ['m', '2', '1', '', '', 's'], config)
+    assert _scan_details(saved) == _scan_details(config)
+
+
+@pytest.mark.parametrize('units, warns', [('mm', True), ('cm', False)])
+def test_joining_an_object_in_other_units_warns(tmp_path, capsys, units, warns):
+    a, _ = _two_objects(tmp_path)
+    _run(tmp_path, [a, '--yes'])
+    _mesh(a / 'frag01_pgs.obj')
+    _, saved = _run(tmp_path, [a, '--units', units, '--yes'])
+    assert len(saved[0]['variants']) == 3
+    assert ('measured in cm' in capsys.readouterr().err) is warns
+
+
+@pytest.mark.parametrize('title', ['A > B', 'A>B'])
+def test_group_title_containing_the_separator_is_kept(tmp_path, title):
+    config = [_obj('a', group=title), _obj('b')]
+    _, saved = _run(tmp_path, [], ['g', 'all', title, 's'], config)
+    assert [o['group'] for o in saved] == [title, title]
+    _, saved = _run(tmp_path, [], ['e', '1', '5', '', 'a', 's'], config)
+    assert saved[0]['group'] == title

@@ -182,6 +182,10 @@ def index_leaves(tree: Sequence[Mapping],
             title = node.get('title')
             if not isinstance(title, str) or not title:
                 raise ValueError('catalog group without a title')
+            if 'object' in node:
+                raise ValueError(f'catalog group {title!r} is also an object '
+                                 f'({node["object"]!r}): list the object '
+                                 f'separately, inside the group')
             if not isinstance(node['subitems'], list):
                 raise ValueError(f'catalog group {title!r} needs a list of '
                                  f'"subitems"')

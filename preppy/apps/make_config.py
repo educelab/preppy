@@ -334,6 +334,14 @@ class Session:
             cb.format_group(e.obj['group']) for e in self.entries
             if e.obj.get('group') and _group_ok(e.obj)))
 
+    def to_group(self, text: str):
+        """Converter: typed text as a ``group`` value. A group already in the
+        config keeps its form, since its title may contain the separator."""
+        known = {cb.format_group(e.obj['group']): e.obj['group']
+                 for e in self.entries
+                 if e.obj.get('group') and _group_ok(e.obj)}
+        return known[text] if text in known else cb.parse_group(text)
+
     def files(self, obj: Mapping) -> List[Path]:
         """The OBJ files ``obj``'s variants use."""
         return [(self.data_root / v['obj']).resolve()
@@ -409,6 +417,13 @@ def add_variants(session: Session, obj: Dict, paths: Sequence[Path]) -> None:
     if obj.get('nodataFill') and not session.defaults.get('nodataFill'):
         print(f"  Uses {_id(obj)}'s background color, {obj['nodataFill']}. If "
               "that's wrong for this scan, edit the variant.")
+    units = obj.get('units') or manifest.DEFAULT_UNITS
+    given = session.defaults.get('units')
+    if given and given != units:
+        _warn(f'Warning: {_id(obj)} is measured in {units}, so these files will '
+              f'be too, not in {given}: an object has only one unit. If they '
+              f'are in {given}, move them out into an object of their own (E, '
+              'V, then M) and set its "units" in the config file.')
 
 
 def load(path: Path, *, force: bool = False) -> List[Entry]:
@@ -430,6 +445,9 @@ def load(path: Path, *, force: bool = False) -> List[Entry]:
         raise SystemExit(f"error: can't open {path}: it should be a list of "
                          'objects, each with a list of variants. Fix it in a '
                          'text editor, or use --force to start over.')
+    config = [{**_without_nulls(o),
+               'variants': [_without_nulls(v) for v in o['variants']]}
+              for o in config]
     problems = _file_only_problems(config)
     if problems:
         raise SystemExit(f"error: can't open {path}: fix these in a text "
@@ -440,6 +458,13 @@ def load(path: Path, *, force: bool = False) -> List[Entry]:
         _warn(f'Note: {path} has problems to fix before it can be saved:\n  '
               + '\n  '.join(errors))
     return [Entry(dict(o), copy.deepcopy(dict(o))) for o in config]
+
+
+def _without_nulls(entry: Mapping) -> Dict:
+    """``entry`` without its null fields, which mean the same as leaving them
+    out; except for ``nodataFill``, where null turns off an inherited color."""
+    return {k: v for k, v in entry.items()
+            if v is not None or k == 'nodataFill'}
 
 
 def _file_only_problems(config: Sequence[Mapping]) -> List[str]:
@@ -889,18 +914,19 @@ def group_objects(session: Session, ui: LineUI) -> None:
     if not picked:
         return
     objs = [session.entries[i].obj for i in picked]
-    text = ui.ask(f'Catalog group (nest with "{cb.GROUP_SEP}"; '
-                  f'{ui.clear_how} to list them ungrouped)',
-                  cb.format_group(objs[0].get('group'))
-                  or session.defaults.get('group'),
-                  convert=_group_text, completions=session.known_groups())
+    group = ui.ask(f'Catalog group (nest with "{cb.GROUP_SEP}"; '
+                   f'{ui.clear_how} to list them ungrouped)',
+                   cb.format_group(objs[0].get('group'))
+                   or session.defaults.get('group'),
+                   convert=session.to_group,
+                   completions=session.known_groups())
     grouped = sum(bool(o.get('group')) for o in objs)
-    if not text and not (grouped and _yes(
+    if not group and not (grouped and _yes(
             ui, f'Take {_count(grouped, "object")} out of '
                 f'{"its group" if grouped == 1 else "their groups"}')):
         return
     for i, obj in zip(picked, objs):
-        _regroup(obj, cb.parse_group(text))
+        _regroup(obj, group)
         session.entries[i].obj = cb.ordered_object(obj)
         print(f'  {_summary(obj)}')
     session.changed = True
@@ -1068,7 +1094,7 @@ def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
         convert = _url_safe(taken, 'Output folder', 'by another object')
         default = manifest.object_prefix(obj)
     elif key == 'group':
-        convert, completions = _group_text, session.known_groups()
+        convert, completions = session.to_group, session.known_groups()
         default = cb.format_group(current)
     elif key == 'shortTitle':
         default = current or (cb.propose_short_title(obj.get('title') or '',
@@ -1078,7 +1104,7 @@ def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
     value = ui.ask(message, default, required=required, convert=convert,
                    completions=completions)
     if key == 'group':
-        _regroup(obj, cb.parse_group(value))
+        _regroup(obj, value)
         return
     if key == 'title':
         _retitle(obj, value)

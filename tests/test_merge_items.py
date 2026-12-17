@@ -426,7 +426,8 @@ def test_case_only_rename_keeps_the_new_folder(tmp_path):
                                          remove=['frag01'])
     assert [l['manifest'] for _, l in manifest.index_leaves(tree)] == [
         'Frag01/manifest.json']
-    assert (catalog / 'Frag01' / 'manifest.json').is_file()
+    # Where names are case-sensitive, the old folder is another one: deleted.
+    assert folders(catalog) == ['Frag01']
 
 
 def test_folders_differing_only_in_case_collide(tmp_path):
@@ -651,3 +652,81 @@ def test_replacing_or_removing_a_symlink_keeps_what_it_points_to(tmp_path):
     assert not (catalog / 'B').is_symlink()
     for name in 'AB':
         assert (tmp_path / f'store_{name}' / 'manifest.json').is_file()
+
+
+# --- Catalogs edited by hand ----------------------------------------------------
+
+def test_update_keeps_fields_added_to_groups(tmp_path):
+    catalog = make_catalog(tmp_path, ['A'])
+    leaf = json.loads((catalog / 'index.json').read_text())[0]
+    (catalog / 'index.json').write_text(json.dumps([
+        {'title': 'Naples', 'note': 'outer', 'subitems': [
+            {'title': 'P.Herc. 118', 'note': 'inner', 'subitems': [leaf]}]}]))
+    new = make_output_dir(tmp_path / 'new', 'B', group=['Naples'])
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog,
+                                         sort=True)
+    assert titles(tree) == ['Naples, B', 'Naples, P.Herc. 118, A']
+    assert tree[0]['note'] == 'outer'
+    assert tree[0]['subitems'][1]['note'] == 'inner'
+
+
+def test_group_that_is_also_an_object_is_refused(tmp_path):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    parent, child = json.loads((catalog / 'index.json').read_text())
+    before = json.dumps([{**parent, 'subitems': [child]}])
+    (catalog / 'index.json').write_text(before)
+    new = make_output_dir(tmp_path / 'new', 'C')
+    with pytest.raises(ValueError, match="'A' is also an object"):
+        merge_items.merge_output_dirs([new], catalog, base=catalog)
+    assert (catalog / 'index.json').read_text() == before
+
+
+def test_remove_leaves_out_a_source_object_at_a_full_url(tmp_path):
+    a = make_output_dir(tmp_path / 'a', 'A')
+    b = make_output_dir(tmp_path / 'b', 'B')
+    _host_elsewhere(b, 'B')
+    tree = merge_items.merge_output_dirs([a, b], tmp_path / 'out',
+                                         remove=['B'])
+    assert ids(tree) == ['A']
+
+
+@pytest.mark.parametrize('thumb, warns', [
+    ('thumbs/A.jpg', True), ('A/A_thumb.jpg', False),
+    ('https://host/A.jpg', False)])
+def test_thumbnail_outside_the_object_folder_is_reported(tmp_path, capsys,
+                                                         thumb, warns):
+    a = make_output_dir(tmp_path / 'a', 'A')
+    leaf = json.loads((a / 'index.json').read_text())[0]
+    (a / 'index.json').write_text(json.dumps([{**leaf, 'thumb': thumb}]))
+    merge_items.merge_output_dirs([a], tmp_path / 'out')
+    assert ("weren't copied" in capsys.readouterr().err) is warns
+
+
+def test_output_can_be_named_by_its_index_file(tmp_path, monkeypatch):
+    a = make_output_dir(tmp_path / 'a', 'A')
+    out = tmp_path / 'catalog'
+    for _ in range(2):  # new, then existing
+        _cli(monkeypatch, a, '-o', out / 'index.json')
+        assert ids(json.loads((out / 'index.json').read_text())) == ['A']
+        assert folders(out) == ['A']
+
+
+def test_failed_copy_changes_no_other_object(tmp_path, monkeypatch):
+    # C takes over A's old folder, but D doesn't fit: A must still be there.
+    catalog = make_output_dir(tmp_path / 'catalog', 'A', subdir='X')
+    sources = [make_output_dir(tmp_path / 'moved', 'A', subdir='Y'),
+               make_output_dir(tmp_path / 'other', 'C', subdir='X'),
+               make_output_dir(tmp_path / 'last', 'D')]
+    real = merge_items.shutil.copytree
+
+    def full_disk(src, dst):
+        if src.name == 'D':
+            raise OSError(28, 'No space left on device')
+        return real(src, dst)
+
+    monkeypatch.setattr(merge_items.shutil, 'copytree', full_disk)
+    with pytest.raises(OSError, match='No space'):
+        merge_items.merge_output_dirs(sources, catalog, base=catalog)
+    assert json.loads((catalog / 'X' / 'manifest.json').read_text()) == {
+        'id': 'A'}
+    assert sorted(p.name for p in catalog.iterdir()) == ['X', 'index.json']
