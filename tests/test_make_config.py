@@ -213,7 +213,8 @@ def test_ordered_object_puts_keys_in_schema_order():
 def test_parse_picks():
     assert make_config._parse_picks('all', 3) == [0, 1, 2]
     assert make_config._parse_picks('3, 1-2', 4) == [0, 1, 2]
-    for bad in ('0', '5', 'x', '2-1'):
+    assert make_config._parse_picks('1 3 5 - 6', 13) == [0, 2, 4, 5]
+    for bad in ('0', '5', 'x', '2-1', '3-'):
         with pytest.raises(ValueError):
             make_config._parse_picks(bad, 4)
 
@@ -1108,3 +1109,48 @@ def test_group_title_containing_the_separator_is_kept(tmp_path, title):
     assert [o['group'] for o in saved] == [title, title]
     _, saved = _run(tmp_path, [], ['e', '1', '5', '', 'a', 's'], config)
     assert saved[0]['group'] == title
+
+
+def test_command_line_group_reuses_a_title_containing_the_separator(tmp_path):
+    config = [_obj('z', group='A>B')]
+    _, saved = _run(tmp_path, [_two_objects(tmp_path)[0], '--catalog-group',
+                               'A>B', '--yes'], config=config)
+    assert [o['group'] for o in saved] == ['A>B', 'A>B']
+    _, saved = _run(tmp_path, [tmp_path / 'frag02', '--catalog-group', 'C>D',
+                               '--yes'], config=config)
+    assert saved[1]['group'] == ['C', 'D']
+
+
+def test_moving_out_keeps_the_variant_that_opens_first(tmp_path):
+    variants = [{'suffix': 'uv', 'obj': 'uv.obj'},
+                {'suffix': 'ir', 'obj': 'ir.obj'},
+                {'suffix': 'rgb', 'obj': 'rgb.obj', 'default': True}]
+    answers = ['e', '1', 'v', 'm', '2-3', 'new', '', '', '', '', 'b', 'a', 's']
+    _, saved = _run(tmp_path, [], answers, [_obj(variants=variants)])
+    assert [v.get('default') for v in saved[1]['variants']] == [None, True]
+
+
+def test_files_typed_in_other_capitalization_are_still_skipped(tmp_path):
+    _mesh(tmp_path / 'meshes' / 'frag01' / 'a.obj')
+    if not (tmp_path / 'MESHES').exists():
+        pytest.skip('file names here are case-sensitive')
+    _, first = _run(tmp_path, [tmp_path / 'meshes', '--yes'])
+    _, again = _run(tmp_path, [tmp_path / 'MESHES', '--yes'])
+    assert again == first
+
+
+def test_odd_paths_do_not_end_the_menu(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write = make_config.manifest.write_json
+
+    def fail_on_config(data, path):
+        if path.name == 'config.json':
+            raise OSError(28, 'No space left on device')
+        return write(data, path)
+    monkeypatch.setattr(make_config.manifest, 'write_json', fail_on_config)
+    answers = ['e', '1', '3', 'Edited', 'a', 'a', 'x' * 300,
+               's', '~config.json']
+    code, _ = _run(tmp_path, [], answers, [_obj()])
+    assert code == 0 and "Can't add these" in capsys.readouterr().out
+    saved = json.loads((tmp_path / '~config.json').read_text())
+    assert saved[0]['title'] == 'Edited'

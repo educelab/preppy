@@ -410,7 +410,7 @@ def propose_object(proposed_id: str, members: List[Dict], *, data_root: Path,
     each OBJ a variant (the first opens first), and ``defaults`` (group,
     credit, date, nodataFill, units) for the rest."""
     defaults = defaults or {}
-    group = parse_group(defaults.get('group'))
+    group = defaults.get('group')
     variants = [build_variant(m['suffix'],
                               config_obj_path(m['path'], data_root),
                               default=(i == 0))

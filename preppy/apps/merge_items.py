@@ -14,6 +14,7 @@ Two input shapes, auto-detected:
 """
 
 import argparse
+import contextlib
 import json
 import shutil
 import sys
@@ -148,15 +149,13 @@ def load_index(path):
         raise ValueError(f"'{index}': {e}") from None
 
 
-def _group_fields(tree, path=()):
-    """Yield each group's path and the fields it has besides its title and
-    objects, such as ones added to a catalog by hand."""
+def _groups(tree, path=()):
+    """Yield each group in ``tree`` with its path."""
     for node in tree:
         if 'subitems' in node:
             at = path + (node['title'],)
-            yield at, {k: v for k, v in node.items()
-                       if k not in ('title', 'subitems')}
-            yield from _group_fields(node['subitems'], at)
+            yield at, node
+            yield from _groups(node['subitems'], at)
 
 
 def _restore_group_fields(tree, fields, path=()):
@@ -198,7 +197,7 @@ def _enclosing(folder):
 
 def plan_merge(sources, *, overwrite=False, base=None, remove=(),
                index_only=False):
-    """Resolve the merge; return ``(planned, removed_dirs)``.
+    """Resolve the merge; return ``(planned, removed_dirs, base_dirs)``.
 
     ``planned`` lists ``(src_dir, subdir_name, path, leaf)`` for every object
     to list; each leaf keeps its group path. Duplicate object ids across
@@ -210,14 +209,16 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=(),
     ``base`` is an existing catalog seeding the merge (an incremental update):
     its objects are planned with a ``src_dir`` of ``None`` — already in place,
     nothing to copy — and keep their position in the listing. A source
-    redeclaring one replaces it without ``overwrite``; that is the point. A
-    base that itself lists an id twice is an error.
+    redeclaring one replaces it without ``overwrite``; that is the point.
+    Fields added to its entry by hand are kept. A base that itself lists an id
+    twice is an error.
 
     Objects whose id is in ``remove`` are left out; an id found nowhere is an
     error, and so is one a source provides in an update (adding and removing
     it at once). ``removed_dirs`` names the base's folders that no listed
     object uses any more. One may differ from a listed object's folder only in
-    case, which makes it the same folder on macOS and Windows.
+    case, which makes it the same folder on macOS and Windows. ``base_dirs``
+    names all of the base's object folders.
 
     A base object whose manifest is elsewhere, such as at a full URL, has no
     folder here (``None``), so its files are never touched. With
@@ -260,6 +261,9 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=(),
                     f"duplicate object '{oid}': '{root}' has it too. Add "
                     f"--overwrite to keep the last source's copy")
 
+            if oid in planned:  # keep added fields, but not an old thumbnail
+                leaf.update({k: v for k, v in planned[oid][3].items()
+                             if k not in leaf and k != 'thumb'})
             src = None if is_base or not subdir else root / subdir
             planned[oid] = (src, subdir, path, leaf)
             if is_base:
@@ -297,18 +301,64 @@ def plan_merge(sources, *, overwrite=False, base=None, remove=(),
         # Keep a folder that holds a kept object or is part of one.
         return key not in in_use and not claimed.keys() & _enclosing(key)
     removed_dirs = [d for d in dict.fromkeys(base_folders) if unused(d)]
-    return list(planned.values()), removed_dirs
+    return list(planned.values()), removed_dirs, base_folders
 
 
-def _check_sources_outside(sources, folders):
-    """Refuse to replace or delete a folder that holds one of the sources."""
-    for folder in filter(Path.exists, folders):
-        for source in sources:
-            root = index_root(source).resolve()
-            if any(p.samefile(folder) for p in (root, *root.parents)):
-                raise ValueError(
-                    f"can't merge '{root}' here: object folder '{folder}' "
-                    f'would replace it. Write to another folder')
+def _file_id(path):
+    """Identifies a file or folder, however its path is written."""
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino
+
+
+def _folder_ids(path):
+    """The ``_file_id`` of ``path`` and of every folder it's in."""
+    path = path.resolve()
+    return {_file_id(p) for p in (path, *path.parents) if p.exists()}
+
+
+def _not_ours(folder, listed):
+    """Why deleting ``folder`` could lose files preppy didn't write, or None.
+    For a symlink only the link goes, so nothing is lost."""
+    if folder.is_symlink() or not folder.is_dir():
+        return None
+    names = [p.name for p in folder.iterdir() if not p.name.startswith('.')]
+    if any(name.lower().endswith('.obj') for name in names):
+        return 'it holds OBJ files'
+    built = [n for n in names if n == 'manifest.json' or (
+        n.startswith(f'{folder.name}_') and n.endswith(('.glb', '_thumb.jpg')))]
+    if not listed and len(built) < len(names) and 'manifest.json' not in names:
+        return "it has no manifest.json, so preppy didn't build it"
+    return None
+
+
+def _check_folders(sources, copies, removed, listed):
+    """Refuse a merge that would replace or delete a source, copy a folder
+    into itself, or replace or delete scans, or a folder that preppy didn't
+    write and the catalog doesn't have ``listed``.
+
+    An object's ID is often the name of the folder its scans are in, so
+    writing beside the scans could otherwise replace them.
+    """
+    holds = {}  # folder -> the source in it
+    for root in [*map(index_root, sources), *(src for src, _ in copies)]:
+        for folder_id in _folder_ids(root):
+            holds.setdefault(folder_id, root)
+    for folder in [*(dst for _, dst in copies), *removed]:
+        root = holds.get(_file_id(folder)) if folder.exists() else None
+        if root:
+            raise ValueError(
+                f"can't merge '{root}' here: updating object folder "
+                f"'{folder}' would replace it or delete it. Write to another "
+                f'folder, or move the source out of the catalog')
+    for src, dst in copies:
+        if _file_id(src) in _folder_ids(dst):
+            raise ValueError(f"can't write to '{dst}': it's inside "
+                             f"'{src}', the folder to copy")
+    for folder in [*(dst for _, dst in copies), *removed]:
+        why = _not_ours(folder, folder in listed)
+        if why:
+            raise ValueError(f"can't replace or delete folder '{folder}': "
+                             f'{why}. Move it, or write to another folder')
 
 
 def _same_folder(a, b):
@@ -365,13 +415,16 @@ def _swap_in(dst):
     return old if old.exists() or old.is_symlink() else None
 
 
-def copy_object_dirs(copies, delete):
-    """Copy object folders, given as ``(src, dst)`` pairs; ``delete`` is called
-    with each folder that was replaced.
+@contextlib.contextmanager
+def copy_object_dirs(copies):
+    """Copy object folders, given as ``(src, dst)`` pairs, around the block
+    that lists them. Yields the folders they replaced, moved aside, for the
+    caller to delete afterwards.
 
-    Nothing is replaced until every copy is complete, so running out of space
-    leaves the catalog as it was.
+    Nothing is replaced until every copy is complete, and if a folder can't be
+    replaced or the block fails, the catalog is put back as it was.
     """
+    swapped = []
     try:
         for src, dst in copies:
             tmp, old = _tmp_and_old(dst)
@@ -380,10 +433,14 @@ def copy_object_dirs(copies, delete):
                 _delete_folder(old)  # left by an earlier merge
             shutil.copytree(src, tmp)
         for _, dst in copies:
-            replaced = _swap_in(dst)
-            if replaced:
-                delete(replaced)
+            swapped.append((dst, _swap_in(dst)))
+        yield [old for _, old in swapped if old]
     except BaseException:
+        for dst, old in reversed(swapped):
+            with contextlib.suppress(OSError):
+                dst.rename(_tmp_and_old(dst)[0])
+                if old:
+                    old.rename(dst)
         for _, dst in copies:
             shutil.rmtree(_tmp_and_old(dst)[0], ignore_errors=True)
         raise
@@ -397,7 +454,7 @@ def merge_output_dirs(sources, out_dir, *, overwrite=False, sort=False,
     ``index.json``. Groups with the same title at the same level merge; with
     ``sort`` every level is natural-sorted by title, otherwise objects keep
     their source order. The plan is resolved up front, so a collision fails
-    before anything is copied.
+    before anything is copied, and a merge that fails later changes nothing.
 
     ``base`` (normally ``out_dir`` itself) makes this an incremental update:
     only the sources' objects are copied and the rest of the catalog is left
@@ -408,49 +465,58 @@ def merge_output_dirs(sources, out_dir, *, overwrite=False, sort=False,
     and a base object's directory is deleted (not with ``index_only``).
     """
     out_dir = Path(out_dir)
-    planned, removed_dirs = plan_merge(sources, overwrite=overwrite,
-                                       base=base, remove=remove,
-                                       index_only=index_only)
-    group_fields = {}
+    planned, removed_dirs, base_dirs = plan_merge(
+        sources, overwrite=overwrite, base=base, remove=remove,
+        index_only=index_only)
+    group_fields, empty_groups = {}, []
     for source in [*([] if base is None else [base]), *sources]:
-        for path, fields in _group_fields(_read_index(source)[1]):
-            group_fields.setdefault(path, {}).update(fields)
+        for path, group in _groups(_read_index(source)[1]):
+            group_fields.setdefault(path, {}).update(
+                {k: v for k, v in group.items()
+                 if k not in ('title', 'subitems')})
+            if not group['subitems']:
+                empty_groups.append((path, None))
+    tree = _restore_group_fields(
+        manifest.build_index([*((path, leaf) for _, _, path, leaf in planned),
+                              *empty_groups]), group_fields)
+    if sort:
+        tree = manifest.sort_index(tree)
+
+    copies = []
+    if index_only:
+        removed_dirs = []
+    else:
+        for src, _, _, leaf in planned:
+            if src is None:
+                continue
+            path = src / PurePosixPath(leaf['manifest']).name
+            if not path.is_file():
+                raise FileNotFoundError(f"can't find '{path}', listed in its "
+                                        f'{INDEX_NAME}. Build it again')
+        # A source that is the output itself is already in place.
+        copies = [(src, out_dir / subdir) for src, subdir, _, _ in planned
+                  if src is not None
+                  and not _same_folder(src, out_dir / subdir)]
+        _check_folders(sources, copies, [out_dir / d for d in removed_dirs],
+                       {out_dir / d for d in base_dirs})
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    failed = []
+    with copy_object_dirs(copies) as replaced:
+        if not index_only:
+            _warn_missing_thumbs(planned, out_dir)
+        manifest.write_json(tree, out_dir / INDEX_NAME)
 
-    def delete(folder):
+    # Delete these last, so the listing never names a folder that's gone.
+    kept = {subdir.casefold(): out_dir / subdir
+            for _, subdir, _, _ in planned if subdir}
+    unused = [out_dir / d for d in removed_dirs
+              if not _same_folder(out_dir / d, kept.get(d.casefold()))]
+    failed = []
+    for folder in [*replaced, *unused]:
         try:
             _delete_folder(folder)
         except OSError as e:
             failed.append(f"'{folder}' ({e.strerror or e})")
-
-    if not index_only:
-        for src, subdir, _, _ in planned:
-            if src is not None and not src.is_dir():
-                raise FileNotFoundError(f"can't find object folder '{src}' "
-                                        f'listed in its {INDEX_NAME}')
-        # A source that is the output itself is already in place.
-        copies = [(src, out_dir / subdir) for src, subdir, _, _ in planned
-                  if src is not None
-                  and src.resolve() != (out_dir / subdir).resolve()]
-        _check_sources_outside(sources, [dst for _, dst in copies]
-                               + [out_dir / d for d in removed_dirs])
-        copy_object_dirs(copies, delete)
-        _warn_missing_thumbs(planned, out_dir)
-
-    tree = _restore_group_fields(
-        manifest.build_index((path, leaf) for _, _, path, leaf in planned),
-        group_fields)
-    if sort:
-        tree = manifest.sort_index(tree)
-    manifest.write_json(tree, out_dir / INDEX_NAME)
-    # Delete these last, so the listing never names a folder that's gone.
-    kept = {subdir.casefold(): out_dir / subdir
-            for _, subdir, _, _ in planned if subdir}
-    for folder in [] if index_only else removed_dirs:
-        if not _same_folder(out_dir / folder, kept.get(folder.casefold())):
-            delete(out_dir / folder)
     if failed:
         raise OSError("the catalog's listing was updated, but these folders "
                       "couldn't be deleted, so delete them yourself: "

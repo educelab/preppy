@@ -281,19 +281,22 @@ the output folder and the `index.json` catalogs are merged:
 preppy-merge-items run1/ run2/ run3/ -o catalog/
 ```
 
-The object ID is the merge key, and groups with the same title merge into one,
-keeping any fields you added to them by hand.
-Relative `manifest`/`thumb` URIs are preserved by keeping each object's folder
-name. Duplicate IDs across sources are an error — pass `--overwrite` to keep the
-last source's copy. Two objects can't share a folder, even one whose name
-differs only in capitalization, and one can't be inside another's. An object's
-folder is the one holding its manifest, so catalogs that keep objects deeper
-(`voyager/<id>/`) work too. The whole merge is checked before anything is
-copied. `-o` replaces the output folder's `index.json`, so use `--update` to add
-to an existing catalog. Every level of the merged catalog is sorted by title in natural order
-("P.Herc. 2" before "P.Herc. 10"); `--no-sort` keeps source order instead. An
-`index.json` from an earlier preppy release, a flat `{"objects": [...]}` list,
-is read as ungrouped objects.
+The object ID is the merge key, and groups with the same title merge into one.
+Fields you added by hand to a group or an object are kept, and so are empty
+groups. Relative `manifest`/`thumb` URIs are preserved by keeping each object's
+folder name. Duplicate IDs across sources are an error — pass `--overwrite` to
+keep the last source's copy. Two objects can't share a folder, even one whose
+name differs only in capitalization, and one can't be inside another's. An
+object's folder is the one holding its manifest, so catalogs that keep objects
+deeper (`voyager/<id>/`) work too. The whole merge is checked before anything is
+copied, and one that fails partway puts the output folder back as it was. A
+folder holding OBJ files is never replaced or deleted, and neither is one that
+preppy didn't write, unless the catalog lists it. `-o` replaces the output
+folder's `index.json`, so use `--update` to add to an existing catalog. Every
+level of the merged catalog is sorted by title in natural order ("P.Herc. 2"
+before "P.Herc. 10"); `--no-sort` keeps source order instead. An `index.json`
+from an earlier preppy release, a flat `{"objects": [...]}` list, is read as
+ungrouped objects.
 
 To add a few objects to a catalog that already exists, `--update` merges them in
 place instead of rebuilding the whole thing — only the named sources' object

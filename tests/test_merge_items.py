@@ -730,3 +730,128 @@ def test_failed_copy_changes_no_other_object(tmp_path, monkeypatch):
     assert json.loads((catalog / 'X' / 'manifest.json').read_text()) == {
         'id': 'A'}
     assert sorted(p.name for p in catalog.iterdir()) == ['X', 'index.json']
+
+
+# --- Fifth review: folders that must survive, and merges that fail late ---------
+
+def test_source_built_inside_the_catalog_is_not_deleted(tmp_path):
+    # preppy -o site/voyager, then merged into site/: A would move to site/A.
+    site = make_output_dir(tmp_path / 'site', 'A', subdir='voyager/A')
+    leaf = manifest.index_entry('A', 'A', 'A/manifest.json')
+    (site / 'voyager' / 'index.json').write_text(json.dumps([leaf]))
+    with pytest.raises(ValueError, match='would replace it or delete it'):
+        merge_items.merge_output_dirs([site / 'voyager'], site, base=site)
+    assert folders(site) == ['voyager/A']
+
+
+def test_a_folder_of_scans_is_not_replaced(tmp_path):
+    # An object's ID is by default the name of the folder its scans are in.
+    scan = tmp_path / 'frag01' / 'frag01_rgb.obj'
+    scan.parent.mkdir()
+    scan.write_text('v 0 0 0')
+    run = make_output_dir(tmp_path / 'out', 'frag01')
+    with pytest.raises(ValueError, match='it holds OBJ files'):
+        merge_items.merge_output_dirs([run], tmp_path)
+    assert scan.is_file() and not (tmp_path / 'index.json').exists()
+
+
+def test_update_replaces_a_listed_folder_without_a_manifest(tmp_path):
+    catalog = make_catalog(tmp_path, ['A'])
+    (catalog / 'A' / 'manifest.json').rename(catalog / 'A' / 'scene.json')
+    new = make_output_dir(tmp_path / 'new', 'A')
+    merge_items.merge_output_dirs([new], catalog, base=catalog)
+    assert folders(catalog) == ['A']
+
+
+def test_writing_inside_a_source_object_is_refused(tmp_path):
+    run = make_output_dir(tmp_path / 'run', 'A')
+    with pytest.raises(ValueError, match='the folder to copy'):
+        merge_items.merge_output_dirs([run], run / 'A' / 'merged')
+    assert not (run / 'A' / 'merged').exists()
+
+
+def test_source_object_without_its_manifest_is_refused(tmp_path):
+    catalog = make_catalog(tmp_path, ['A'])
+    new = make_output_dir(tmp_path / 'new', 'A')
+    (new / 'A' / 'manifest.json').unlink()
+    with pytest.raises(FileNotFoundError, match="can't find .*manifest.json"):
+        merge_items.merge_output_dirs([new], catalog, base=catalog)
+    assert folders(catalog) == ['A']
+
+
+@pytest.mark.parametrize('failure', ['replace B', 'write the listing'])
+def test_a_merge_that_fails_late_puts_everything_back(tmp_path, monkeypatch,
+                                                      failure):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    before = (catalog / 'index.json').read_text()
+    sources = [make_output_dir(tmp_path / f'new_{oid}', oid, 'Rebuilt')
+               for oid in ('A', 'B', 'C')]
+    for oid in 'AB':
+        (catalog / oid / 'old.glb').write_bytes(b'old')
+    real = Path.rename
+
+    def locked(self, target):
+        if self == catalog / 'B':
+            raise PermissionError(13, 'In use', str(self))
+        return real(self, target)
+
+    def full_disk(*_):
+        raise OSError(28, 'No space left on device')
+
+    if failure == 'replace B':
+        monkeypatch.setattr(Path, 'rename', locked)
+    else:
+        monkeypatch.setattr(merge_items.manifest, 'write_json', full_disk)
+    with pytest.raises(OSError):
+        merge_items.merge_output_dirs(sources, catalog, base=catalog)
+    assert (catalog / 'index.json').read_text() == before
+    assert all((catalog / oid / 'old.glb').is_file() for oid in 'AB')
+    assert sorted(p.name for p in catalog.iterdir()) == ['A', 'B',
+                                                         'index.json']
+
+
+def test_update_keeps_fields_added_to_objects(tmp_path):
+    catalog = make_catalog(tmp_path, ['A'])
+    leaf = json.loads((catalog / 'index.json').read_text())[0]
+    (catalog / 'index.json').write_text(json.dumps([{**leaf, 'note': 'mine'}]))
+    new = make_output_dir(tmp_path / 'new', 'A', 'Rebuilt')
+    leaf = json.loads((new / 'index.json').read_text())[0]
+    del leaf['thumb']
+    (new / 'index.json').write_text(json.dumps([leaf]))
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog)
+    # The rebuilt object has no thumbnail, so the old one isn't listed.
+    assert tree == [{**leaf, 'note': 'mine'}]
+
+
+def test_update_keeps_empty_groups(tmp_path):
+    catalog = make_catalog(tmp_path, ['A'])
+    leaf = json.loads((catalog / 'index.json').read_text())[0]
+    empty = {'title': 'Paris', 'note': 'soon', 'subitems': []}
+    (catalog / 'index.json').write_text(json.dumps(
+        [{'title': 'Naples', 'subitems': [leaf, empty]}]))
+    new = make_output_dir(tmp_path / 'new', 'B', group=['Naples'])
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog)
+    assert ids(tree) == ['A', 'B'] and empty in tree[0]['subitems']
+
+
+@pytest.mark.parametrize('contents', [['IMG_0001.jpg'],
+                                      ['manifest.json', 'frag01_rgb.obj']])
+def test_scans_are_never_replaced(tmp_path, contents):
+    # Photos for photogrammetry, or OBJ files preppy built beside.
+    for name in contents:
+        (tmp_path / 'frag01').mkdir(exist_ok=True)
+        (tmp_path / 'frag01' / name).write_text('{}')
+    run = make_output_dir(tmp_path / 'out', 'frag01')
+    with pytest.raises(ValueError, match="can't replace or delete"):
+        merge_items.merge_output_dirs([run], tmp_path)
+    assert sorted(p.name for p in (tmp_path / 'frag01').iterdir()) == sorted(
+        contents)
+
+
+def test_removing_an_object_keeps_scans_in_its_folder(tmp_path):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    (catalog / 'B' / 'B_rgb.obj').write_text('v 0 0 0')
+    with pytest.raises(ValueError, match='it holds OBJ files'):
+        merge_items.merge_output_dirs([], catalog, base=catalog,
+                                      remove=['B'])
+    assert (catalog / 'B' / 'B_rgb.obj').is_file()

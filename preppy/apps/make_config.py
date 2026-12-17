@@ -177,13 +177,14 @@ def make_ui() -> LineUI:
 
 
 def _parse_picks(value: str, count: int) -> List[int]:
-    """``all`` or ``1,3-5`` as 0-based indexes; ``ValueError`` if out of range."""
+    """``all``, ``1,3-5`` or ``1 3-5`` as 0-based indexes; ``ValueError`` if
+    out of range."""
     if value.strip().lower() == 'all':
         return list(range(count))
     picks = []
-    for part in value.replace(' ', '').split(','):
-        first, _, last = part.partition('-')
-        if not first.isdecimal() or (last and not last.isdecimal()):
+    for part in re.split(r'[,\s]+', re.sub(r'\s*-\s*', '-', value.strip())):
+        first, dash, last = part.partition('-')
+        if not first.isdecimal() or (dash and not last.isdecimal()):
             raise ValueError('Enter numbers such as 1,3-5, or "all".')
         lo, hi = int(first), int(last or first)
         if not 1 <= lo <= hi <= count:
@@ -284,9 +285,14 @@ def _color(value: str) -> str:
                          f'"{OFF}".') from None
 
 
-def _group_text(text: str) -> str:
-    """Converter: normalized group text, refusing an empty nested level."""
-    return cb.format_group(cb.parse_group(text))
+def _file_key(path: Path):
+    """Identifies a file even if its path is typed in other capitalization, on
+    disks that ignore it."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return path
+    return str(path).casefold(), stat.st_dev, stat.st_ino
 
 
 # --- The config being edited -------------------------------------------------
@@ -334,7 +340,7 @@ class Session:
             cb.format_group(e.obj['group']) for e in self.entries
             if e.obj.get('group') and _group_ok(e.obj)))
 
-    def to_group(self, text: str):
+    def to_group(self, text: Optional[str]):
         """Converter: typed text as a ``group`` value. A group already in the
         config keeps its form, since its title may contain the separator."""
         known = {cb.format_group(e.obj['group']): e.obj['group']
@@ -353,7 +359,8 @@ class Session:
         objs = cb.expand_inputs(inputs)
         if not objs:
             raise ValueError('no OBJ files found in ' + ', '.join(inputs))
-        new = [o for o in objs if o not in used]
+        used_keys = {_file_key(p) for p in used}
+        new = [o for o in objs if _file_key(o) not in used_keys]
         if len(new) < len(objs):
             print(f'Skipped {_count(len(objs) - len(new), "OBJ file")} already '
                   'in the config.')
@@ -378,6 +385,8 @@ class Session:
         if not new:
             return
         taken, added = self.taken(), 0
+        defaults = {**self.defaults,
+                    'group': self.to_group(self.defaults.get('group'))}
         # Group new files together with the config's, to see which belong.
         groups = cb.group_objs(natsorted(new | set(owners), key=str),
                                self.group_by, self.separator)
@@ -395,7 +404,7 @@ class Session:
             taken[cb.name_key(object_id)] = object_id
             self.entries.append(Entry(cb.propose_object(
                 object_id, fresh, data_root=self.data_root,
-                defaults=self.defaults)))
+                defaults=defaults)))
             added += 1
         if added:
             print(f'Added {_count(added, "new object")} with proposed values.')
@@ -534,8 +543,8 @@ def save(session: Session, ui: Optional[LineUI] = None) -> bool:
                        ) if ui else None
         if not other:
             return False
-        other = Path(other).expanduser()
-        if other.exists() and not _yes(ui, f'Replace {other}'):
+        other = Path(os.path.expanduser(other))
+        if os.path.exists(other) and not _yes(ui, f'Replace {other}'):
             return False
         session.path = other
     session.changed = False
@@ -758,7 +767,7 @@ def _ask_files(ui: LineUI, add: Callable[[List[str]], None]) -> None:
         return
     try:
         add([os.path.expanduser(p) for p in _split_paths(text)])
-    except ValueError as e:
+    except (ValueError, OSError) as e:  # OSError: e.g. permission denied
         print("Can't add these:\n  " + str(e).replace('\n', '\n  '))
 
 
@@ -1279,8 +1288,10 @@ def _split_suffixes(variants: Sequence[Mapping],
 def _split_object(object_id: str, source: Mapping,
                   variants: Sequence[Mapping]) -> Dict:
     """A new object holding ``variants`` of ``source``, in the same catalog
-    group and with the same units, credit, date and background color."""
-    variants = [dict(v, default=True if n == 0 else None)
+    group and with the same units, credit, date and background color. A
+    variant that opened first still does."""
+    first = manifest.default_variant_index(variants)
+    variants = [dict(v, default=True if n == first else None)
                 for n, v in enumerate(variants)]
     obj = {'id': object_id, 'title': object_id, 'group': source.get('group'),
            'variants': [cb.ordered_variant(v) for v in variants],
@@ -1467,7 +1478,7 @@ def start(args: argparse.Namespace) -> Session:
     if args.inputs:
         try:
             session.add_objs(args.inputs)
-        except ValueError as e:
+        except (ValueError, OSError) as e:
             raise SystemExit("error: can't use these inputs:\n  "
                              + str(e).replace('\n', '\n  '))
     return session
@@ -1487,7 +1498,7 @@ def main(argv: Optional[Sequence[str]] = None,
                          'color such as #FF7F00')
     if args.catalog_group:
         try:
-            args.catalog_group = _group_text(args.catalog_group)
+            cb.parse_group(args.catalog_group)
         except ValueError as e:
             parser.error(f'--catalog-group: {e}')
     try:

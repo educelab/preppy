@@ -151,11 +151,13 @@ def group_path(object_cfg: Mapping) -> GroupPath:
     return tuple(path)
 
 
-def build_index(placed: Iterable[Tuple[GroupPath, Mapping]]) -> List[Dict]:
+def build_index(placed: Iterable[Tuple[GroupPath, Optional[Mapping]]]
+                ) -> List[Dict]:
     """Build the ``index.json`` catalog tree from ``(group path, leaf)`` pairs.
 
     Groups are ``{title, subitems}`` and appear where their first object does;
-    objects keep their given order within each group.
+    objects keep their given order within each group. A leaf of ``None`` only
+    adds its group, empty if nothing else is in it.
     """
     tree: List[Dict] = []
     groups: Dict[GroupPath, Dict] = {}
@@ -167,7 +169,8 @@ def build_index(placed: Iterable[Tuple[GroupPath, Mapping]]) -> List[Dict]:
                 groups[key] = {'title': path[depth], 'subitems': []}
                 nodes.append(groups[key])
             nodes = groups[key]['subitems']
-        nodes.append(dict(leaf))
+        if leaf is not None:
+            nodes.append(dict(leaf))
     return tree
 
 
