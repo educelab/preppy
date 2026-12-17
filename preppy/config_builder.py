@@ -333,13 +333,19 @@ VARIANT_KEY_ORDER = ('suffix', 'label', 'obj', 'default', 'nodataFill',
 GROUP_SEP = '>'
 
 
+def without_nulls(entry: Mapping) -> Dict:
+    """``entry`` without its null fields, which mean the same as leaving them
+    out; except for ``nodataFill``, where null turns off an inherited color."""
+    return {k: v for k, v in entry.items()
+            if v is not None or k == 'nodataFill'}
+
+
 def _ordered(entry: Mapping, order: Sequence[str]) -> Dict:
-    """``entry`` with known keys in ``order``, then any others. None is dropped,
-    except for ``nodataFill``, where it turns off an inherited color."""
+    """``entry`` without nulls (see :func:`without_nulls`), with known keys in
+    ``order``, then any others."""
     keys = [k for k in order if k in entry]
     keys += [k for k in entry if k not in order]
-    return {k: entry[k] for k in keys
-            if entry[k] is not None or k == 'nodataFill'}
+    return without_nulls({k: entry[k] for k in keys})
 
 
 def ordered_object(obj: Mapping) -> Dict:
@@ -388,6 +394,15 @@ def propose_short_title(title: str, group) -> str:
     return title
 
 
+def short_title(title: str, group) -> Optional[str]:
+    """The name proposed for an object titled ``title`` in ``group``, or None
+    when that's the title itself or there is no group."""
+    if not group:
+        return None
+    short = propose_short_title(title, group)
+    return None if short == title else short
+
+
 def build_variant(suffix: str, obj: str, *, label: Optional[str] = None,
                   default: bool = False) -> Dict:
     """A variant entry with keys in the documented order; empty fields omitted."""
@@ -415,9 +430,8 @@ def propose_object(proposed_id: str, members: List[Dict], *, data_root: Path,
                               config_obj_path(m['path'], data_root),
                               default=(i == 0))
                 for i, m in enumerate(members)]
-    short = propose_short_title(proposed_id, group) if group else None
     return build_object(
         proposed_id, proposed_id, variants, group=group,
-        shortTitle=None if short == proposed_id else short,
+        shortTitle=short_title(proposed_id, group),
         **{k: defaults.get(k) for k in ('credit', 'date', 'nodataFill',
                                         'units')})

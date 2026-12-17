@@ -44,6 +44,11 @@ OBJECT_META_FIELDS = ('title', 'titles', 'subtitle', 'inventory',
 VARIANT_OVERRIDE_FIELDS = ('credit', 'date', 'method', 'description')
 
 
+def object_units(object_cfg: Mapping) -> str:
+    """The units an object is measured in."""
+    return object_cfg.get('units') or DEFAULT_UNITS
+
+
 def default_variant_index(variants: Sequence[Mapping]) -> int:
     """Return the index of the variant to mark ``default``.
 
@@ -109,7 +114,7 @@ def build_manifest(object_cfg: Mapping,
         val = object_cfg.get(field)
         if val is not None:
             manifest[field] = val
-    manifest['units'] = object_cfg.get('units') or DEFAULT_UNITS
+    manifest['units'] = object_units(object_cfg)
     manifest['variants'] = list(variant_entries)
 
     defaults = [v for v in variant_entries if v.get('default')]
@@ -151,13 +156,15 @@ def group_path(object_cfg: Mapping) -> GroupPath:
     return tuple(path)
 
 
-def build_index(placed: Iterable[Tuple[GroupPath, Optional[Mapping]]]
+def build_index(placed: Iterable[Tuple[GroupPath, Optional[Mapping]]], *,
+                group_fields: Optional[Mapping[GroupPath, Mapping]] = None
                 ) -> List[Dict]:
     """Build the ``index.json`` catalog tree from ``(group path, leaf)`` pairs.
 
     Groups are ``{title, subitems}`` and appear where their first object does;
     objects keep their given order within each group. A leaf of ``None`` only
-    adds its group, empty if nothing else is in it.
+    adds its group, empty if nothing else is in it. ``group_fields`` gives
+    groups other fields, by path.
     """
     tree: List[Dict] = []
     groups: Dict[GroupPath, Dict] = {}
@@ -166,7 +173,9 @@ def build_index(placed: Iterable[Tuple[GroupPath, Optional[Mapping]]]
         for depth in range(len(path)):
             key = path[:depth + 1]
             if key not in groups:
-                groups[key] = {'title': path[depth], 'subitems': []}
+                groups[key] = {'title': path[depth],
+                               **(group_fields or {}).get(key, {}),
+                               'subitems': []}
                 nodes.append(groups[key])
             nodes = groups[key]['subitems']
         if leaf is not None:

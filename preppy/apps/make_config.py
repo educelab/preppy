@@ -27,6 +27,7 @@ from typing import (Callable, Dict, Iterable, List, Mapping, Optional,
 
 from natsort import natsorted
 
+from preppy import cache
 from preppy import config_builder as cb
 from preppy import manifest
 
@@ -305,9 +306,14 @@ class Entry:
     original: Optional[Dict] = None
 
 
+def _by_key(names: Iterable[Optional[str]]) -> Dict[str, str]:
+    """``names`` by ``name_key``, to look up ones that collide."""
+    return {cb.name_key(name): name for name in names if name}
+
+
 def _names_used(objs: Sequence[Mapping]) -> Dict[str, str]:
-    return {cb.name_key(name): name for obj in objs
-            for name in (obj.get('id'), manifest.object_prefix(obj)) if name}
+    return _by_key(name for obj in objs
+                   for name in (obj.get('id'), manifest.object_prefix(obj)))
 
 
 @dataclass
@@ -335,17 +341,19 @@ class Session:
         objs = [e.obj for i, e in enumerate(self.entries) if i != skip]
         return _names_used([*objs, *self.split])
 
+    def _groups(self) -> Dict[str, object]:
+        """The config's catalog groups, by the text that shows them."""
+        return {cb.format_group(e.obj['group']): e.obj['group']
+                for e in self.entries
+                if e.obj.get('group') and _group_ok(e.obj)}
+
     def known_groups(self) -> List[str]:
-        return list(dict.fromkeys(
-            cb.format_group(e.obj['group']) for e in self.entries
-            if e.obj.get('group') and _group_ok(e.obj)))
+        return list(self._groups())
 
     def to_group(self, text: Optional[str]):
         """Converter: typed text as a ``group`` value. A group already in the
         config keeps its form, since its title may contain the separator."""
-        known = {cb.format_group(e.obj['group']): e.obj['group']
-                 for e in self.entries
-                 if e.obj.get('group') and _group_ok(e.obj)}
+        known = self._groups()
         return known[text] if text in known else cb.parse_group(text)
 
     def files(self, obj: Mapping) -> List[Path]:
@@ -426,7 +434,7 @@ def add_variants(session: Session, obj: Dict, paths: Sequence[Path]) -> None:
     if obj.get('nodataFill') and not session.defaults.get('nodataFill'):
         print(f"  Uses {_id(obj)}'s background color, {obj['nodataFill']}. If "
               "that's wrong for this scan, edit the variant.")
-    units = obj.get('units') or manifest.DEFAULT_UNITS
+    units = manifest.object_units(obj)
     given = session.defaults.get('units')
     if given and given != units:
         _warn(f'Warning: {_id(obj)} is measured in {units}, so these files will '
@@ -454,8 +462,8 @@ def load(path: Path, *, force: bool = False) -> List[Entry]:
         raise SystemExit(f"error: can't open {path}: it should be a list of "
                          'objects, each with a list of variants. Fix it in a '
                          'text editor, or use --force to start over.')
-    config = [{**_without_nulls(o),
-               'variants': [_without_nulls(v) for v in o['variants']]}
+    config = [{**cb.without_nulls(o),
+               'variants': [cb.without_nulls(v) for v in o['variants']]}
               for o in config]
     problems = _file_only_problems(config)
     if problems:
@@ -467,13 +475,6 @@ def load(path: Path, *, force: bool = False) -> List[Entry]:
         _warn(f'Note: {path} has problems to fix before it can be saved:\n  '
               + '\n  '.join(errors))
     return [Entry(dict(o), copy.deepcopy(dict(o))) for o in config]
-
-
-def _without_nulls(entry: Mapping) -> Dict:
-    """``entry`` without its null fields, which mean the same as leaving them
-    out; except for ``nodataFill``, where null turns off an inherited color."""
-    return {k: v for k, v in entry.items()
-            if v is not None or k == 'nodataFill'}
 
 
 def _file_only_problems(config: Sequence[Mapping]) -> List[str]:
@@ -574,7 +575,8 @@ def _cleanup_steps(loaded: Sequence[Mapping],
             folder = manifest.object_prefix(obj)
             ids[obj['id']] = folders[folder] = None
             for var in obj['variants']:
-                files[folder, f'{folder}/{folder}_{var.get("suffix")}.*'] = None
+                name = cache.hashed_name(folder, var.get('suffix'), ext='*')
+                files[folder, f'{folder}/{name}'] = None
                 links[obj['id'], var.get('suffix')] = None
         return ids, folders, files, links
 
@@ -628,9 +630,7 @@ def _id(obj: Mapping) -> str:
 
 def _short_title(obj: Mapping, group) -> Optional[str]:
     """The name proposed for ``obj`` in ``group``; None when that's its title."""
-    title = obj.get('title') or ''
-    short = cb.propose_short_title(title, group)
-    return None if short == title else short
+    return cb.short_title(obj.get('title') or '', group)
 
 
 def _regroup(obj: Dict, group) -> None:
@@ -680,17 +680,20 @@ def _group_ok(obj: Mapping) -> bool:
         return False
 
 
+def _rows(nodes: Sequence[Dict], pad: str = '') -> Iterable:
+    """The catalog tree as ``(indent, group title)`` and ``(indent, entry
+    index)`` rows, in the order the menu shows them."""
+    for node in nodes:
+        if 'subitems' in node:
+            yield pad, node['title']
+            yield from _rows(node['subitems'], pad + '  ')
+        else:
+            yield pad, node['entry']
+
+
 def display_order(session: Session) -> List[int]:
     """Entry indexes in the order the menu numbers them."""
-    return [leaf['entry'] for _, leaf in manifest.index_leaves(
-        [_titled(n) for n in _catalog(session)])]
-
-
-def _titled(node: Dict) -> Dict:
-    """``node`` with the fields ``index_leaves`` checks filled in."""
-    if 'subitems' in node:
-        return {**node, 'subitems': [_titled(n) for n in node['subitems']]}
-    return {**node, 'title': '-', 'object': '-', 'manifest': '-'}
+    return [i for _, i in _rows(_catalog(session)) if isinstance(i, int)]
 
 
 def show_objects(session: Session) -> None:
@@ -699,16 +702,7 @@ def show_objects(session: Session) -> None:
     if not session.entries:
         print('  (none yet: add OBJ files with A)')
         return
-    rows = []  # (indent, group title) or (indent, object entry index)
-
-    def walk(nodes, pad):
-        for node in nodes:
-            if 'subitems' in node:
-                rows.append((pad, node['title']))
-                walk(node['subitems'], pad + '  ')
-            else:
-                rows.append((pad, node['entry']))
-    walk(_catalog(session), '')
+    rows = list(_rows(_catalog(session)))
 
     # Numbers get a column of their own, so indentation shows only depth;
     # IDs are padded so names line up at every depth.
@@ -802,6 +796,8 @@ def _menu_remove(session: Session, ui: LineUI) -> None:
 #: have them too, as the default for their variants.
 _SCAN_FIELDS = {'credit': 'credit line', 'date': 'capture date',
                 'nodataFill': 'background color'}
+#: What a variant without its own value takes from its object.
+_INHERITED = (*_SCAN_FIELDS, 'description')
 #: Details a move loses, because a variant has no place for them.
 _LOST_FIELDS = {'title': 'title', 'titles': 'translated titles',
                 'subtitle': 'subtitle', 'inventory': 'inventory number'}
@@ -830,9 +826,9 @@ def move_objects(session: Session, ui: LineUI) -> None:
         return
     target = session.entries[target_index].obj
     objs = [session.entries[i].obj for i in picked]
-    units = target.get('units') or manifest.DEFAULT_UNITS
+    units = manifest.object_units(target)
     for obj in objs:
-        theirs = obj.get('units') or manifest.DEFAULT_UNITS
+        theirs = manifest.object_units(obj)
         if theirs != units:
             print(f"Can't move {_id(obj)}: it's measured in {theirs} and "
                   f'{_id(target)} in {units}, and an object has only one unit.')
@@ -851,11 +847,8 @@ def move_objects(session: Session, ui: LineUI) -> None:
     moved = []
     for obj, name in zip(objs, _names_apart(objs, target)):
         for var in obj['variants']:
-            print(f'\n{var["obj"]}')
-            named = _ask_variant_names(
-                var, _moved_suffix(obj, var, name, taken), taken, ui)
-            taken.update(_suffixes_used([named]))
-            moved.append((obj, named))
+            moved.append((obj, _ask_variant_names(
+                var, _moved_suffix(obj, var, name, taken), taken, ui)))
     _keep_from_spreading(target, objs)
     target['variants'] += [_moved_variant(obj, var, target)
                            for obj, var in moved]
@@ -906,7 +899,7 @@ def _moved_suffix(obj: Mapping, var: Mapping, name: str,
 
 def _moved_variant(obj: Mapping, var: Mapping, target: Mapping) -> Dict:
     """``var`` for its new object, keeping what it got from its old one."""
-    kept = {k: obj[k] for k in (*_SCAN_FIELDS, 'description')
+    kept = {k: obj[k] for k in _INHERITED
             if k in obj and k not in var
             and (k not in target or obj[k] != target[k])}
     return cb.ordered_variant({**var, **kept, 'default': None})
@@ -995,14 +988,14 @@ def _shown(obj: Mapping, key: str) -> str:
         return f'{obj.get("title", "")} (same as the title)'
     text = _value_text(obj, key)
     own = sum(key in v for v in obj['variants'])
-    if own and key in (*_SCAN_FIELDS, 'description'):
+    if own and key in _INHERITED:
         text += f' ({_count(own, "variant")} set separately: see V)'
     return text
 
 
 def _shown_for_variant(obj: Mapping, var: Mapping, key: str) -> str:
     """A variant's field as the editor shows it, with what it inherits."""
-    if key not in var and key in obj and key in (*_SCAN_FIELDS, 'description'):
+    if key not in var and key in obj and key in _INHERITED:
         return f"{_value_text(obj, key)} (the object's)"
     return _value_text(var, key)
 
@@ -1069,6 +1062,18 @@ def edit_object(session: Session, index: int, ui: LineUI) -> None:
                 _edit_field(session, index, obj, FIELDS[action], ui)
 
 
+def _prompt(spec) -> str:
+    _, label, note, _ = spec
+    return f'{label} ({note})' if note else label
+
+
+def _current(entry: Mapping, key: str) -> Optional[str]:
+    """A field's value as an answer's default, or None if it has none."""
+    if key == 'nodataFill' and key in entry and entry[key] is None:
+        return OFF
+    return str(entry[key]) if entry.get(key) else None
+
+
 def _ask_field(entry: Dict, spec, ui: LineUI,
                convert: Optional[Callable] = None) -> None:
     """Ask for and set a field that needs nothing but its own value."""
@@ -1077,9 +1082,7 @@ def _ask_field(entry: Dict, spec, ui: LineUI,
         print(f'{label} has a translation per language; edit it in the file.')
         return
     color = key == 'nodataFill'
-    value = ui.ask(f'{label} ({note})' if note else label,
-                   None if _value_text(entry, key) == '-'
-                   else _value_text(entry, key), required=required,
+    value = ui.ask(_prompt(spec), _current(entry, key), required=required,
                    convert=_color if color else convert)
     if color and value == OFF:
         entry[key] = None
@@ -1088,11 +1091,10 @@ def _ask_field(entry: Dict, spec, ui: LineUI,
 
 
 def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
-    key, label, note, required = spec
+    key, _, _, required = spec
     if key not in ('id', 'prefix', 'title', 'group', 'shortTitle'):
         _ask_field(obj, spec, ui)
         return
-    message = f'{label} ({note})' if note else label
     current = obj.get(key)
     convert, completions = None, ()
     default = str(current) if current else None
@@ -1110,7 +1112,7 @@ def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
                                                      obj.get('group'))
                               if obj.get('group') else None)
 
-    value = ui.ask(message, default, required=required, convert=convert,
+    value = ui.ask(_prompt(spec), default, required=required, convert=convert,
                    completions=completions)
     if key == 'group':
         _regroup(obj, value)
@@ -1217,8 +1219,15 @@ def _remove_variant(variants: List[Dict], ui: LineUI) -> None:
 def _keep_a_default(removed: Sequence[Mapping], variants: List[Dict]) -> None:
     """Choose a new default variant if it was among ``removed``."""
     if any(v.get('default') for v in removed):
-        variants[0] = cb.ordered_variant({**variants[0], 'default': True})
+        _make_default(variants, 0)
         print(f'{variants[0].get("suffix") or "?"} now opens first.')
+
+
+def _make_default(variants: List[Dict], n: int) -> None:
+    """Make variant ``n`` the one that opens first."""
+    for i, v in enumerate(variants):
+        if bool(v.get('default')) != (i == n):
+            variants[i] = cb.ordered_variant({**v, 'default': i == n or None})
 
 
 def _move_out(session: Session, index: int, obj: Dict, ui: LineUI) -> None:
@@ -1246,12 +1255,10 @@ def _move_out(session: Session, index: int, obj: Dict, ui: LineUI) -> None:
         required=True, convert=_url_safe(taken, 'Object ID',
                                          'by another object'))
     moved = [variants[n] for n in picked]
-    used, named = {}, []
-    for var, suffix in zip(moved, _split_suffixes(
-            moved, [files[n] for n in picked])):
-        print(f'\n{var["obj"]}')
-        named.append(_ask_variant_names(var, suffix, used, ui))
-        used.update(_suffixes_used(named))
+    used = {}
+    named = [_ask_variant_names(var, suffix, used, ui)
+             for var, suffix in zip(moved, _split_suffixes(
+                 moved, [files[n] for n in picked]))]
     session.split.append(_split_object(object_id, obj, named))
     variants[:] = [v for n, v in enumerate(variants) if n not in picked]
     print(f'{object_id} will be an object of its own, with '
@@ -1290,13 +1297,12 @@ def _split_object(object_id: str, source: Mapping,
     """A new object holding ``variants`` of ``source``, in the same catalog
     group and with the same units, credit, date and background color. A
     variant that opened first still does."""
-    first = manifest.default_variant_index(variants)
-    variants = [dict(v, default=True if n == first else None)
-                for n, v in enumerate(variants)]
+    variants = list(variants)
+    _make_default(variants, manifest.default_variant_index(variants))
     obj = {'id': object_id, 'title': object_id, 'group': source.get('group'),
            'variants': [cb.ordered_variant(v) for v in variants],
            **{k: source[k] for k in ('units', *_SCAN_FIELDS) if k in source}}
-    _share_with_object(obj, (*_SCAN_FIELDS, 'description'))
+    _share_with_object(obj, _INHERITED)
     if obj['group']:
         obj['shortTitle'] = _short_title(obj, obj['group'])
     return cb.ordered_object(obj)
@@ -1320,25 +1326,27 @@ def _pick_default(variants: List[Dict], ui: LineUI) -> None:
                   convert=_number(len(variants)))
     if pick is None:
         return
-    for n, v in enumerate(variants):
-        _set(v, 'default', n == pick or None)
-        variants[n] = cb.ordered_variant(v)
+    _make_default(variants, pick)
 
 
 def _suffixes_used(variants: Iterable[Mapping]) -> Dict[str, str]:
-    return {cb.name_key(v['suffix']): v['suffix']
-            for v in variants if v.get('suffix')}
+    return _by_key(v.get('suffix') for v in variants)
 
 
 def _ask_variant_names(var: Mapping, suffix: Optional[str],
                        taken: Dict[str, str], ui: LineUI) -> Dict:
-    """``var`` with the ID and name answered, proposing ``suffix`` as its ID."""
-    suffix = ui.ask('Variant ID (used in file names and links)', suffix,
-                    required=True,
-                    convert=_url_safe(taken, 'Variant ID', 'in this object'))
-    label = ui.ask("Variant name (shown in the viewer's switcher)",
-                   var.get('label'))
+    """``var`` with the ID and name answered, proposing ``suffix`` as its ID.
+    The ID is added to ``taken``."""
+    print(f'\n{var["obj"]}')
+    suffix = ui.ask(_prompt(VARIANT_FIELDS[0]), suffix, required=True,
+                    convert=_variant_id(taken))
+    label = ui.ask(_prompt(VARIANT_FIELDS[1]), var.get('label'))
+    taken[cb.name_key(suffix)] = suffix
     return cb.ordered_variant({**var, 'suffix': suffix, 'label': label})
+
+
+def _variant_id(taken: Mapping[str, str]) -> Callable[[str], str]:
+    return _url_safe(taken, 'Variant ID', 'in this object')
 
 
 def _edit_variant(obj: Dict, n: int, old: Optional[str], ui: LineUI) -> None:
@@ -1362,13 +1370,14 @@ def _edit_variant(obj: Dict, n: int, old: Optional[str], ui: LineUI) -> None:
         with _ctrl_c_goes_back():
             spec = VARIANT_FIELDS[action]
             _ask_field(var, spec, ui,
-                       _url_safe(taken, 'Variant ID', 'in this object')
+                       _variant_id(taken)
                        if spec[0] == 'suffix' else None)
             variants[n] = cb.ordered_variant(var)
             if spec[0] == 'suffix' and old and old != var['suffix']:
                 folder = manifest.object_prefix(obj)
                 _print_changes('variant', [
-                    f'files: {folder}_{old}.* -> {folder}_{var["suffix"]}.*',
+                    f'files: {cache.hashed_name(folder, old, ext="*")} -> '
+                    f'{cache.hashed_name(folder, var["suffix"], ext="*")}',
                     f'viewer links: &variant={old} -> '
                     f'&variant={var["suffix"]}'])
 
