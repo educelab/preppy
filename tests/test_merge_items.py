@@ -5,6 +5,7 @@ are what's covered here.
 """
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -18,10 +19,10 @@ def make_output_dir(root, object_id, title=None, subdir=None, group=()):
     obj_dir = root / subdir
     obj_dir.mkdir(parents=True)
     (obj_dir / 'manifest.json').write_text(json.dumps({'id': object_id}))
-    (obj_dir / f'{subdir}_rgb.abc12345.glb').write_bytes(b'glb')
+    (obj_dir / f'{object_id}_rgb.abc12345.glb').write_bytes(b'glb')
     leaf = manifest.index_entry(object_id, title or object_id,
                                 f'{subdir}/manifest.json',
-                                thumb=f'{subdir}/{subdir}_thumb.jpg')
+                                thumb=f'{subdir}/{object_id}_thumb.jpg')
     tree = manifest.build_index([(tuple(group), leaf)])
     (root / 'index.json').write_text(json.dumps(tree))
     return root
@@ -82,9 +83,11 @@ def test_load_index_rejects_missing_and_malformed(tmp_path):
 
 def test_object_subdir_requires_a_subdirectory():
     assert merge_items.object_subdir({'manifest': 'OBJ/manifest.json'}) == 'OBJ'
+    assert merge_items.object_subdir(
+        {'manifest': 'voyager/OBJ/manifest.json'}) == 'voyager/OBJ'
     # The merge copies into and deletes this folder: it must stay inside.
     for outside in ('../OBJ/manifest.json', '/abs/OBJ/manifest.json',
-                    'OBJ/../../x/manifest.json',
+                    'OBJ/../../x/manifest.json', '//host/OBJ/manifest.json',
                     'https://host/OBJ/manifest.json',
                     '..\\..\\x/manifest.json', 'C:foo/manifest.json'):
         with pytest.raises(ValueError, match="isn't in an object folder"):
@@ -504,3 +507,147 @@ def test_failed_delete_is_reported(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="couldn't be deleted.*Permission"):
         merge_items.merge_output_dirs([], catalog, base=catalog, remove=['B'])
     assert ids(json.loads((catalog / 'index.json').read_text())) == ['A']
+
+
+# --- Catalogs laid out like herc-website's, and interrupted replacements -------
+
+def make_site(root, ids):
+    """A catalog that keeps its objects in voyager/<id>/."""
+    sources = [make_output_dir(root / f'site_{oid}', oid,
+                               subdir=f'voyager/{oid}') for oid in ids]
+    merge_items.merge_output_dirs(sources, root / 'site')
+    return root / 'site'
+
+
+def folders(root):
+    return sorted(str(p.parent.relative_to(root))
+                  for p in root.rglob('manifest.json'))
+
+
+def test_nested_catalog_update_touches_only_the_named_objects(tmp_path):
+    site = make_site(tmp_path, ['A', 'B', 'C'])
+    make_output_dir(site / 'voyager', 'unlisted')
+    new = make_output_dir(tmp_path / 'new', 'A', 'Rebuilt',
+                          subdir='voyager/A')
+    tree = merge_items.merge_output_dirs([new], site, base=site, remove=['B'])
+    assert titles(tree) == ['Rebuilt', 'C']
+    assert folders(site) == ['voyager/A', 'voyager/C', 'voyager/unlisted']
+
+
+def test_removing_the_only_listed_object_keeps_its_neighbors(tmp_path):
+    site = make_site(tmp_path, ['A'])
+    make_output_dir(site / 'voyager', 'unlisted')
+    merge_items.merge_output_dirs([], site, base=site, remove=['A'])
+    assert folders(site) == ['voyager/unlisted']
+
+
+def test_an_object_inside_anothers_folder_is_refused(tmp_path):
+    catalog = make_catalog(tmp_path, ['A'])
+    inner = make_output_dir(tmp_path / 'new', 'B', subdir='a/B')
+    with pytest.raises(ValueError, match="'B' is inside the folder of "
+                                         "object 'A'"):
+        merge_items.merge_output_dirs([inner], catalog, base=catalog)
+
+
+def test_moving_into_its_own_old_folder_keeps_it(tmp_path):
+    catalog = make_catalog(tmp_path, ['A'])
+    inner = make_output_dir(tmp_path / 'new', 'A', subdir='A/v2')
+    merge_items.merge_output_dirs([inner], catalog, base=catalog)
+    assert (catalog / 'A' / 'v2' / 'manifest.json').is_file()
+
+
+def test_update_deletes_the_old_folder_after_two_replacements(tmp_path):
+    catalog = make_catalog(tmp_path, ['X'])
+    same = make_output_dir(tmp_path / 'run1', 'X')
+    moved = make_output_dir(tmp_path / 'run2', 'X', subdir='x2')
+    merge_items.merge_output_dirs([same, moved], catalog, base=catalog,
+                                  overwrite=True)
+    assert folders(catalog) == ['x2']
+
+
+def _host_elsewhere(catalog, object_id):
+    """List ``object_id`` at a full URL."""
+    index = catalog / 'index.json'
+    tree = json.loads(index.read_text())
+    for leaf in tree:
+        if leaf['object'] == object_id:
+            leaf['manifest'] = f'https://host/{object_id}/manifest.json'
+    index.write_text(json.dumps(tree))
+
+
+@pytest.mark.parametrize('index_only', [True, False])
+def test_catalog_objects_at_full_urls_are_left_alone(tmp_path, index_only):
+    catalog = make_catalog(tmp_path, ['A', 'B', 'C'])
+    _host_elsewhere(catalog, 'A')
+    _host_elsewhere(catalog, 'B')
+    new = make_output_dir(tmp_path / 'new', 'D')
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog,
+                                         remove=['B'], index_only=index_only)
+    assert ids(tree) == ['A', 'C', 'D']
+    assert tree[0]['manifest'] == 'https://host/A/manifest.json'
+    assert folders(catalog) == ['A', 'B', 'C'] + ['D'] * (not index_only)
+
+
+def test_sources_at_full_urls_need_index_only(tmp_path):
+    catalog = make_catalog(tmp_path, ['A'])
+    new = make_output_dir(tmp_path / 'new', 'B')
+    _host_elsewhere(new, 'B')
+    with pytest.raises(ValueError, match="can't merge object 'B'"):
+        merge_items.merge_output_dirs([new], catalog, base=catalog)
+    tree = merge_items.merge_output_dirs([new], catalog, base=catalog,
+                                         index_only=True)
+    assert ids(tree) == ['A', 'B']
+
+
+def test_replacing_survives_a_folder_that_cannot_be_deleted(tmp_path,
+                                                            monkeypatch):
+    catalog = make_catalog(tmp_path, ['A'])
+    new = make_output_dir(tmp_path / 'new', 'A', 'Rebuilt')
+    real = merge_items.shutil.rmtree
+
+    def file_in_use(path, *args, **kwargs):
+        (path / 'manifest.json').unlink()
+        raise PermissionError(13, 'In use', str(path))
+
+    monkeypatch.setattr(merge_items.shutil, 'rmtree', file_in_use)
+    with pytest.raises(OSError, match="A.merge-old' .In use"):
+        merge_items.merge_output_dirs([new], catalog, base=catalog)
+    index = json.loads((catalog / 'index.json').read_text())
+    assert titles(index) == ['Rebuilt'] and folders(catalog) == ['A']
+
+    # The next merge clears what was left.
+    monkeypatch.setattr(merge_items.shutil, 'rmtree', real)
+    merge_items.merge_output_dirs([new], catalog, base=catalog)
+    assert sorted(p.name for p in catalog.iterdir()) == ['A', 'index.json']
+
+
+def test_old_assets_return_if_the_new_ones_cannot_move_in(tmp_path,
+                                                          monkeypatch):
+    catalog = make_catalog(tmp_path, ['A'])
+    (catalog / 'A' / 'old.glb').write_bytes(b'old')
+    new = make_output_dir(tmp_path / 'new', 'A')
+    real = Path.rename
+
+    def locked(self, target):
+        if self.name.endswith('.merge-tmp'):
+            raise PermissionError(13, 'In use', str(self))
+        return real(self, target)
+
+    monkeypatch.setattr(Path, 'rename', locked)
+    with pytest.raises(PermissionError):
+        merge_items.merge_output_dirs([new], catalog, base=catalog)
+    assert (catalog / 'A' / 'old.glb').is_file()
+    assert sorted(p.name for p in catalog.iterdir()) == ['A', 'index.json']
+
+
+def test_replacing_or_removing_a_symlink_keeps_what_it_points_to(tmp_path):
+    catalog = make_catalog(tmp_path, ['A', 'B'])
+    for name in 'AB':
+        (catalog / name).rename(tmp_path / f'store_{name}')
+        (catalog / name).symlink_to(tmp_path / f'store_{name}')
+    new = make_output_dir(tmp_path / 'new', 'A')
+    merge_items.merge_output_dirs([new], catalog, base=catalog, remove=['B'])
+    assert not (catalog / 'A').is_symlink() and folders(catalog) == ['A']
+    assert not (catalog / 'B').is_symlink()
+    for name in 'AB':
+        assert (tmp_path / f'store_{name}' / 'manifest.json').is_file()

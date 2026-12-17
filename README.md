@@ -284,7 +284,9 @@ The object ID is the merge key, and groups with the same title merge into one.
 Relative `manifest`/`thumb` URIs are preserved by keeping each object's folder
 name. Duplicate IDs across sources are an error — pass `--overwrite` to keep the
 last source's copy. Two objects can't share a folder, even one whose name
-differs only in capitalization. The whole merge is checked before anything is
+differs only in capitalization, and one can't be inside another's. An object's
+folder is the one holding its manifest, so catalogs that keep objects deeper
+(`voyager/<id>/`) work too. The whole merge is checked before anything is
 copied. `-o` replaces the output folder's `index.json`, so use `--update` to add
 to an existing catalog. Every level of the merged catalog is sorted by title in natural order
 ("P.Herc. 2" before "P.Herc. 10"); `--no-sort` keeps source order instead. An
@@ -304,6 +306,10 @@ an update is), and moves if its group changed. If its folder changed, the old
 folder is deleted. Duplicate IDs *among the sources* are still an error. The
 catalog is rewritten in place, so leave out `-o`.
 
+Merging works on whole objects, not variants. If one run built an object's RGB
+variant and another its IR variant, the later copy replaces the earlier one. To
+have both, list them under one object in the config and rebuild it.
+
 `--index-only` merges the listings and copies or deletes no object folders, for
 a catalog whose files live somewhere this machine cannot reach — point it at a
 copy of the remote `index.json`:
@@ -311,6 +317,9 @@ copy of the remote `index.json`:
 ```shell
 preppy-merge-items new/ --update ./catalog-index/index.json --index-only
 ```
+
+Objects a catalog lists at a full URL stay listed, and their files are never
+touched.
 
 `--remove ID` takes an object out of a catalog: it's dropped from `index.json`
 and, with `--update`, its folder is deleted. Repeat it to remove several. After
