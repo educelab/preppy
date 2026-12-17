@@ -1,6 +1,7 @@
 """Tests for ``preppy-config``: file grouping, OBJ checks, validation, and the
 menu (driven by scripted answers, so no terminal is needed)."""
 
+import itertools
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import pytest
 
 from preppy import config_builder as cb
 from preppy.apps import make_config
+from preppy.apps.file_prep import resolve_nodata_fill
 
 TEMPLATES = Path(__file__).resolve().parents[1] / 'templates'
 
@@ -216,18 +218,37 @@ def test_parse_picks():
             make_config._parse_picks(bad, 4)
 
 
-def test_rename_steps_match_what_changed():
-    steps = make_config._rename_steps
-    folder_only = steps('A', 'A', 'pa', 'pb')
-    assert 'delete pa/ from your output' in folder_only
+def _steps(loaded, final):
+    return '\n'.join(make_config._cleanup_steps(loaded, final))
+
+
+def test_cleanup_steps_match_what_changed():
+    a = _obj('A', prefix='pa')
+    assert _steps([a], [a, _obj('new')]) == ''
+    assert _steps([a], [{**a, 'title': 'Other'}]) == ''
+
+    folder_only = _steps([a], [_obj('A', prefix='pb')])
+    assert 'delete from your output: pa/' in folder_only
     assert '--remove' not in folder_only and '--update <catalog>/' in folder_only
 
-    id_only = steps('A', 'A2', 'pa', 'pa')
+    id_only = _steps([a], [_obj('A2', prefix='pa')])
     assert 'delete' not in id_only and '--remove A' in id_only
+    assert '?object=A' in id_only
 
-    case_only = steps('frag01', 'Frag01', 'frag01', 'Frag01')
-    assert 'delete' not in case_only and '--remove frag01' in case_only
-    assert 'Before rebuilding, move frag01/ out' in ' '.join(case_only.split())
+    case_only = _steps([_obj('frag01')], [_obj('Frag01')])
+    assert 'Before rebuilding' in case_only and 'After' not in case_only
+    assert '--remove frag01' in case_only
+
+
+def test_cleanup_steps_for_variants():
+    def obj(*suffixes):
+        return _obj('a', variants=[{'suffix': x, 'obj': f'{x}.obj'}
+                                   for x in suffixes])
+    removed = _steps([obj('rgb', 'ir')], [obj('rgb')])
+    assert '--prune' in removed and 'a/a_ir.*' in removed
+    assert '?object=a&variant=ir' in removed and '--remove' not in removed
+    recased = _steps([obj('ir')], [obj('IR')])
+    assert 'Before rebuilding' in recased and '--prune' not in recased
 
 
 # --- The menu --------------------------------------------------------------
@@ -278,7 +299,8 @@ def test_menu_edits_fields_and_variants_then_saves(tmp_path):
                '3', 'Fragment 1',       # title
                '5', 'P.Herc. 118',      # group
                '6', '',                 # name in group: accept the proposal
-               'v', '2', 'infrared', 'Infrared', 'd', '2', 'b',
+               'v', '2', '1', 'infrared', '2', 'Infrared', 'b',
+               'd', '2', 'b',
                'a', 's']
     code, config = _run(tmp_path, _two_objects(tmp_path), answers)
     obj = config[0]
@@ -374,9 +396,20 @@ def test_unreadable_config_stops_with_a_message(tmp_path):
         make_config.main(['-o', str(tmp_path / 'config.json')], _ui([]))
 
 
-def test_missing_output_folder_stops_before_the_menu(tmp_path):
-    with pytest.raises(SystemExit, match="doesn't exist"):
-        make_config.main(['-o', str(tmp_path / 'no' / 'c.json')], _ui([]))
+def test_missing_output_folder_is_created_on_save(tmp_path, capsys):
+    out = tmp_path / 'new' / 'sub' / 'c.json'
+    obj = _mesh(tmp_path / 'm' / 'a.obj')
+    assert make_config.main(['-o', str(out), str(obj)], _ui(['q', 'y'])) == 0
+    assert "doesn't exist yet" in capsys.readouterr().err
+    assert not (tmp_path / 'new').exists()  # nothing is left behind by Quit
+    assert make_config.main(['-o', str(out), str(obj), '--yes']) == 0
+    assert len(json.loads(out.read_text())) == 1
+
+
+def test_output_under_a_file_stops_before_the_menu(tmp_path):
+    (tmp_path / 'file').write_text('')
+    with pytest.raises(SystemExit, match='is a file, not a folder'):
+        make_config.main(['-o', str(tmp_path / 'file' / 'c.json')], _ui([]))
 
 
 def test_missing_input_stops(tmp_path):
@@ -473,7 +506,8 @@ def test_missing_required_fields_can_be_filled_in(tmp_path):
     answers = ['g', 'all', 'X',
                'e', '1', '1', 'new-id', 'a',
                'e', '2', '3', 'B', 'a',
-               'e', '3', 'v', '2', 'ir2', '', '1', 'rgb', '', 'b', 'a', 's']
+               'e', '3', 'v', '2', '1', 'ir2', 'b', '1', '1', 'rgb', 'b', 'b',
+               'a', 's']
     code, saved = _run(tmp_path, [], answers, config)
     assert code == 0 and cb.validate_config(saved) == []
     assert [o['id'] for o in saved] == ['new-id', 'b', 'c']
@@ -546,8 +580,8 @@ def test_ungrouping_several_objects_asks_first(tmp_path):
 def test_ctrl_c_goes_back_one_step_and_keeps_edits(tmp_path):
     ctrl_c = KeyboardInterrupt
     config = [_obj(), _obj('b')]
-    answers = ['e', '1', '3', 'Edited', '4', ctrl_c, 'v', '1', 'new', ctrl_c,
-               ctrl_c, 'a', 'r', ctrl_c, 'g', '1', ctrl_c, ctrl_c, 'n', 's']
+    answers = ['e', '1', '3', 'Edited', '4', ctrl_c, 'v', '1', '1', ctrl_c,
+               ctrl_c, ctrl_c, 'a', 'r', ctrl_c, 'g', '1', ctrl_c, ctrl_c, 'n', 's']
     code, saved = _run(tmp_path, [], answers, config)
     assert code == 0 and saved[0]['title'] == 'Edited'
     assert saved[0]['variants'] == config[0]['variants']
@@ -602,7 +636,8 @@ def test_editing_keeps_a_null_background_color(tmp_path):
     variants = [{'suffix': 'rgb', 'obj': 'a.obj', 'nodataFill': None,
                  'default': True}]
     config = [{**_obj(variants=variants), 'nodataFill': None}]
-    answers = ['e', '1', '11', '', 'v', '1', 'rgb', 'RGB', 'b', 'a', 's']
+    answers = ['e', '1', '11', '', 'v', '1', '7', '', '2', 'RGB', 'b', 'b',
+               'a', 's']
     _, saved = _run(tmp_path, [], answers, config)
     assert saved[0]['nodataFill'] is None
     assert saved[0]['variants'][0]['nodataFill'] is None
@@ -697,7 +732,7 @@ def test_removing_variants(tmp_path, capsys):
         {'suffix': 'ir', 'obj': 'b.obj'}, {'suffix': 'uv', 'obj': 'c.obj'}])]
     # Remove the default; then rename "uv", whose position has shifted; then
     # back out of one removal, do another, and fail to remove the last.
-    answers = ['e', '1', 'v', 'r', '1', '2', 'uv365', '', 'r', '', 'r', '1',
+    answers = ['e', '1', 'v', 'r', '1', '2', '1', 'uv365', 'b', 'r', '', 'r', '1',
                'r', 'b', 'a', 's']
     _, saved = _run(tmp_path, [], answers, config)
     assert saved[0]['variants'] == [{'suffix': 'uv365', 'obj': 'c.obj',
@@ -705,7 +740,8 @@ def test_removing_variants(tmp_path, capsys):
     out = capsys.readouterr().out
     assert 'ir now opens first' in out and 'uv365 now opens first' in out
     assert '&variant=uv -> &variant=uv365' in out
-    assert 'at least one variant' in out and 'preppy --prune' in out
+    assert 'at least one variant' in out
+    assert 'a/a_rgb.*, a/a_ir.*, a/a_uv.*' in out  # cleanup, when saved
 
 
 def test_removed_file_can_be_added_back(tmp_path):
@@ -771,10 +807,12 @@ def test_output_that_is_a_folder_stops_with_a_message(tmp_path):
 def test_variant_rename_note_handles_a_change_of_case(tmp_path, capsys, new,
                                                       prune):
     config = [_obj(variants=[{'suffix': 'ir', 'obj': 'a.obj'}])]
-    _run(tmp_path, [], ['e', '1', 'v', '1', new, '', 'b', 'a', 's'], config)
+    _run(tmp_path, [], ['e', '1', 'v', '1', '1', new, 'b', 'b', 'a', 's'],
+         config)
     out = capsys.readouterr().out
     assert ('preppy --prune' in out) is prune
-    assert ('Before rebuilding, delete a_ir.*' in out) is not prune
+    assert ('Before rebuilding' in out) is not prune
+    assert 'a/a_ir.*' in out
 
 
 def test_adding_notes_config_files_missing_from_the_data_root(tmp_path, capsys):
@@ -800,3 +838,247 @@ def test_unwritable_folder_stops_before_the_menu(tmp_path):
             make_config.main(['-o', str(folder / 'config.json')], _ui([]))
     finally:
         folder.chmod(0o755)
+
+
+# --- Moving objects into another -----------------------------------------------
+
+@pytest.mark.parametrize('names, args, expected', [
+    # One folder per scan: every file has the same name.
+    (['frag01_ir/mesh', 'frag01_rgb/mesh', 'frag01_uv/mesh'], [],
+     ['mesh', 'ir', 'uv']),
+    # The wrong separator: every file is an object of its own.
+    (['f/frag01-ir', 'f/frag01-rgb', 'f/frag01-uv'], ['--group-by', 'name'],
+     ['frag01-rgb', 'ir', 'uv']),
+])
+def test_wrongly_grouped_objects_move_into_one(tmp_path, names, args, expected):
+    for name in names:
+        _mesh(tmp_path / f'{name}.obj')
+    _, saved = _run(tmp_path, [tmp_path, *args],
+                    ['m', '1,3', '2', '', 'Infrared', '', '', 's'])
+    assert len(saved) == 1 and cb.validate_config(saved) == []
+    assert _suffixes(saved[0]) == expected
+    assert [bool(v.get('default')) for v in saved[0]['variants']] == [
+        True, False, False]
+    assert [v.get('label') for v in saved[0]['variants']] == [
+        None, 'Infrared', None]
+
+
+def test_moved_variants_keep_their_ids_and_details(tmp_path):
+    config = [
+        _obj('a', title='a', credit='UK', date='2025'),
+        _obj('b', title='b', credit='BnF', date='2025', nodataFill=None,
+             variants=[{'suffix': 'rgb', 'obj': 'b.obj', 'default': True},
+                       {'suffix': 'uv', 'obj': 'c.obj', 'label': 'UV',
+                        'credit': 'Own'}])]
+    config[1]['nodataFill'] = None  # off, which isn't the same as not set
+    _, saved = _run(tmp_path, [], ['m', '2', '1', '', '', '', '', 's'],
+                    config)
+    assert saved[0]['variants'][1:] == [
+        {'suffix': 'rgb-2', 'obj': 'b.obj', 'nodataFill': None,
+         'credit': 'BnF'},
+        {'suffix': 'uv', 'label': 'UV', 'obj': 'c.obj', 'nodataFill': None,
+         'credit': 'Own'}]
+
+
+def test_move_asks_before_losing_details(tmp_path, capsys):
+    config = [_obj('a'), _obj('b', title='Papyrus', subtitle='Recto')]
+    _, kept = _run(tmp_path, [], ['m', '2', '1', 'n', 'q'], config)
+    assert kept == config
+    out = capsys.readouterr().out
+    assert 'b: title' in out and 'b: subtitle' in out
+    _, saved = _run(tmp_path, [], ['m', '2', '1', 'y', 'ir', '', 's'], config)
+    assert [_suffixes(o) for o in saved] == [['rgb', 'ir']]
+
+
+def test_move_refuses_mixed_units(tmp_path, capsys):
+    config = [_obj('a', title='a'), _obj('b', title='b', units='mm')]
+    _, saved = _run(tmp_path, [], ['m', '2', '1', 'q'], config)
+    assert saved == config
+    assert 'measured in mm and a in cm' in capsys.readouterr().out
+
+
+def test_move_can_be_backed_out_at_every_question(tmp_path, capsys):
+    ctrl_c = KeyboardInterrupt
+    config = [_obj('a', title='a'), _obj('b', title='b'), _obj('c', title='c')]
+    answers = ['m', '', 'm', '2', '', 'm', '2,3', '1', 'ir', '', ctrl_c,
+               'm', '2', '2', ctrl_c, ctrl_c]  # 2 can't move into itself
+    code, saved = _run(tmp_path, [], answers, config)
+    assert code == 0 and saved == config
+    out = capsys.readouterr().out
+    assert 'one of the objects being moved' in out
+    assert 'Quit without saving' not in out
+
+
+def test_moving_a_loaded_object_notes_the_cleanup(tmp_path, capsys):
+    config = [_obj('a', title='a'), _obj('b', title='b', prefix='b-files')]
+    _run(tmp_path, [], ['m', '2', '1', 'ir', '', 's'], config)
+    out = capsys.readouterr().out
+    assert 'b-files/' in out and '--remove b' in out
+    _run(tmp_path, [*_two_objects(tmp_path), '--force'],
+         ['m', '2', '1', '', '', '', '', 's'])
+    assert '--remove' not in capsys.readouterr().out
+
+
+def test_move_needs_another_object(tmp_path, capsys):
+    _run(tmp_path, [], ['m', 'q'], [_obj()])
+    assert 'no other object' in capsys.readouterr().out
+
+
+# --- Moving variants out into an object of their own ---------------------------
+
+def test_variants_move_out_of_a_wrongly_grouped_folder(tmp_path):
+    for name in ('frag01_ir', 'frag01_rgb', 'frag02_ir', 'frag02_rgb'):
+        _mesh(tmp_path / 'flat' / f'{name}.obj')
+    answers = ['e', '1', 'v', 'm', '1-2', '', '', 'Infrared', '', '', 'b', 'a',
+               's']
+    _, saved = _run(tmp_path, [tmp_path / 'flat', '--catalog-group', 'Naples',
+                               '--credit', 'UK', '--units', 'mm'], answers)
+    assert cb.validate_config(saved) == []
+    assert saved[0]['id'] == 'flat'
+    assert saved[0]['variants'] == [
+        {'suffix': 'frag02_ir', 'obj': 'flat/frag02_ir.obj', 'default': True},
+        {'suffix': 'frag02_rgb', 'obj': 'flat/frag02_rgb.obj'}]
+    assert saved[1] == {
+        'id': 'frag01', 'title': 'frag01', 'group': 'Naples', 'credit': 'UK',
+        'units': 'mm', 'variants': [
+            {'suffix': 'ir', 'label': 'Infrared',
+             'obj': 'flat/frag01_ir.obj', 'default': True},
+            {'suffix': 'rgb', 'obj': 'flat/frag01_rgb.obj'}]}
+
+
+def test_moving_in_and_back_out_restores_the_object(tmp_path):
+    config = [_obj('frag01_rgb', title='frag01_rgb', credit='UK',
+                   variants=[{'suffix': 'rgb', 'obj': 'frag01_rgb/m.obj',
+                              'default': True}]),
+              _obj('frag01_ir', title='frag01_ir', credit='BnF',
+                   nodataFill='#FF7F00',
+                   variants=[{'suffix': 'ir', 'obj': 'frag01_ir/m.obj',
+                              'label': 'IR', 'default': True}])]
+    answers = ['m', '2', '1', '', '', 'e', '1', 'v', 'm', '2', '', '', '', 'b',
+               'a', 's']
+    _, saved = _run(tmp_path, [], answers, config)
+    assert saved == config
+
+
+def test_moving_out_is_dropped_with_the_objects_other_edits(tmp_path):
+    variants = [{'suffix': 'rgb', 'obj': 'a.obj', 'default': True},
+                {'suffix': 'ir', 'obj': 'b.obj'}]
+    config = [_obj(variants=variants)]
+    ctrl_c = KeyboardInterrupt
+    answers = ['e', '1', 'v', 'm', '2', 'new', '', '', 'b', 'c', 'y',  # cancel
+               'e', '1', 'v', 'm', '2', 'new', '', ctrl_c, 'b', 'a',
+               'q']
+    code, saved = _run(tmp_path, [], answers, config)
+    assert code == 0 and saved == config
+
+
+def test_moved_out_object_id_is_reserved(tmp_path, capsys):
+    variants = [{'suffix': s, 'obj': f'{s}.obj'} for s in ('x', 'y', 'z')]
+    config = [_obj(variants=variants), _obj('b')]
+    answers = ['e', '1', 'v', 'm', '3', 'A', 'b', 'new', '', '',
+               'm', '2', 'NEW', 'new2', '', '', 'b', '1', 'new', 'a1', 'a', 's']
+    _, saved = _run(tmp_path, [], answers, config)
+    assert [o['id'] for o in saved] == ['a1', 'new', 'new2', 'b']
+    assert capsys.readouterr().out.count('already used by another object') == 2
+
+
+def test_an_object_keeps_at_least_one_variant_when_moving_out(tmp_path, capsys):
+    variants = [{'suffix': s, 'obj': f'{s}.obj'} for s in ('x', 'y')]
+    answers = ['e', '1', 'v', 'm', 'all', 'm', '', 'b', 'c', 'q']
+    _, saved = _run(tmp_path, [], answers, [_obj(variants=variants)])
+    assert saved == [_obj(variants=variants)]
+    assert 'Leave at least one variant' in capsys.readouterr().out
+
+
+# --- Details that belong to each scan -------------------------------------------
+
+def _scan_details(config):
+    """What preppy would use for each OBJ: credit, date and background color."""
+    return {v['obj']: (v.get('credit', o.get('credit')),
+                       v.get('date', o.get('date')),
+                       resolve_nodata_fill(v, o, 'command-line color'))
+            for o in config for v in o['variants']}
+
+
+_UNSET = object()
+
+
+@pytest.mark.parametrize('color_a, color_b', list(itertools.product(
+    [_UNSET, None, '#FF7F00', '#00FF00'], repeat=2)))
+@pytest.mark.parametrize('credit_a, credit_b', list(itertools.product(
+    [_UNSET, 'UK', 'BnF'], repeat=2)))
+def test_moves_never_change_a_scans_details(tmp_path, color_a, color_b,
+                                            credit_a, credit_b):
+    def obj(name, color, credit):
+        fields = {'nodataFill': color, 'credit': credit, 'date': credit}
+        return {**_obj(name, title=name),
+                **{k: v for k, v in fields.items() if v is not _UNSET}}
+    config = [obj('a', color_a, credit_a), obj('b', color_b, credit_b)]
+    move_in = ['m', '2', '1', '', '']
+    _, together = _run(tmp_path, [], [*move_in, 's'], config)
+    assert len(together) == 1 and cb.validate_config(together) == []
+    assert _scan_details(together) == _scan_details(config)
+    _, apart = _run(tmp_path, [], ['e', '1', 'v', 'm', '2', '', '', '', 'b',
+                                   'a', 's'], together)
+    assert _scan_details(apart) == _scan_details(config)
+
+
+def test_the_objects_description_covers_what_moves_in(tmp_path):
+    config = [_obj('a', title='a', description='A fragment'),
+              _obj('b', title='b')]
+    _, saved = _run(tmp_path, [], ['m', '2', '1', '', '', 's'], config)
+    assert saved[0]['description'] == 'A fragment'
+    assert not any('description' in v for v in saved[0]['variants'])
+
+
+def test_variant_editor_sets_details_per_variant(tmp_path, capsys):
+    config = [_obj(credit='UK', nodataFill='#FF7F00', variants=[
+        {'suffix': 'rgb', 'obj': 'a.obj', 'default': True},
+        {'suffix': 'ir', 'obj': 'b.obj', 'date': '2020'}])]
+    answers = ['e', '1', 'v', '2', '3', 'BnF', '4', '-', '5', 'FLIR', '7',
+               'orange', 'OFF', 'b', 'b', 'a', 's']
+    _, saved = _run(tmp_path, [], answers, config)
+    assert saved[0]['variants'] == [
+        {'suffix': 'rgb', 'obj': 'a.obj', 'default': True},
+        {'suffix': 'ir', 'obj': 'b.obj', 'nodataFill': None, 'credit': 'BnF',
+         'method': 'FLIR'}]
+    out = capsys.readouterr().out
+    assert "#FF7F00 (the object's)" in out
+    assert 'UK (1 variant set separately: see V)' in out
+
+
+def test_object_background_color_can_be_turned_off(tmp_path):
+    _, saved = _run(tmp_path, [], ['e', '1', '11', 'off', 'a', 's'], [_obj()])
+    assert saved[0]['nodataFill'] is None
+
+
+def test_added_variant_takes_the_details_given_for_it(tmp_path, capsys):
+    a, _ = _two_objects(tmp_path)
+    _run(tmp_path, [a, '--nodata-fill', '#FF7F00', '--credit', 'UK', '--yes'])
+    _mesh(a / 'frag01_pgs.obj')
+    _run(tmp_path, [a, '--nodata-fill', '#00FF00', '--credit', 'UK', '--yes'])
+    capsys.readouterr()
+    _mesh(a / 'frag01_uv.obj')
+    _, saved = _run(tmp_path, [a, '--yes'])
+    pgs, uv = saved[0]['variants'][2:]
+    assert pgs['nodataFill'] == '#00FF00' and 'credit' not in pgs
+    assert 'nodataFill' not in uv
+    assert "Uses frag01's background color, #FF7F00" in capsys.readouterr().out
+
+
+def test_cleanup_spares_an_id_another_object_took_over(tmp_path, capsys):
+    config = [_obj('frag01', title='frag01',
+                   variants=[{'suffix': 'ir', 'obj': 'a.obj'}]),
+              _obj('frag01_rgb', title='frag01_rgb')]
+    answers = ['m', '1', '2', '', '', 'e', '1', '1', 'frag01', 'a', 's']
+    _, saved = _run(tmp_path, [], answers, config)
+    assert [o['id'] for o in saved] == ['frag01']
+    out = capsys.readouterr().out
+    assert 'delete from your output: frag01_rgb/' in out
+    assert out.rstrip().endswith('--update <catalog>/ --remove frag01_rgb')
+
+
+def test_removing_an_object_shows_its_cleanup(tmp_path, capsys):
+    _run(tmp_path, [], ['r', '2', 'y', 's'], [_obj(), _obj('b')])
+    out = capsys.readouterr().out
+    assert 'delete from your output: b/' in out and '--remove b' in out

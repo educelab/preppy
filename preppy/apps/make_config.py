@@ -22,8 +22,8 @@ import sys
 import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import (Callable, Dict, List, Mapping, Optional, Sequence, Set,
-                    Union)
+from typing import (Callable, Dict, Iterable, List, Mapping, Optional,
+                    Sequence, Set, Union)
 
 from natsort import natsorted
 
@@ -31,6 +31,7 @@ from preppy import config_builder as cb
 from preppy import manifest
 
 CLEAR = '-'
+OFF = 'off'  # a null nodataFill, which turns off an inherited color
 
 EXAMPLES = '''\
 examples:
@@ -41,7 +42,8 @@ examples:
   preppy-config meshes/ --yes                  # add with the proposed values and save, no menu
 '''
 
-MAIN_MENU = '[A]dd OBJ files, [E]dit, [G]roup, [R]emove, [S]ave, or [Q]uit? '
+MAIN_MENU = ('[A]dd OBJ files, [E]dit, [G]roup, [M]ove, [R]emove, [S]ave, or '
+             '[Q]uit? ')
 
 
 def _count(n: int, singular: str) -> str:
@@ -271,11 +273,15 @@ def _url_safe(taken: Dict[str, str], what: str,
     return convert
 
 
-def _hex_color(value: str) -> str:
+def _color(value: str) -> str:
+    """Converter: a hex color, or ``off`` for none, even an inherited one."""
+    if value.lower() == OFF:
+        return OFF
     try:
         return cb.normalize_hex(value)
     except ValueError:
-        raise ValueError('Enter a hex color such as #FF7F00.') from None
+        raise ValueError('Enter a hex color such as #FF7F00, or '
+                         f'"{OFF}".') from None
 
 
 def _group_text(text: str) -> str:
@@ -293,6 +299,11 @@ class Entry:
     original: Optional[Dict] = None
 
 
+def _names_used(objs: Sequence[Mapping]) -> Dict[str, str]:
+    return {cb.name_key(name): name for obj in objs
+            for name in (obj.get('id'), manifest.object_prefix(obj)) if name}
+
+
 @dataclass
 class Session:
     """The config being edited, and what new objects are built from."""
@@ -303,6 +314,10 @@ class Session:
     defaults: Dict = field(default_factory=dict)
     entries: List[Entry] = field(default_factory=list)
     changed: bool = False
+    #: The config as it was opened, for the cleanup steps shown on saving.
+    loaded: List[Mapping] = field(default_factory=list)
+    #: Objects moved out of the one being edited, added when it's accepted.
+    split: List[Dict] = field(default_factory=list)
 
     @property
     def config(self) -> List[Dict]:
@@ -311,10 +326,8 @@ class Session:
     def taken(self, skip: Optional[int] = None) -> Dict[str, str]:
         """Every object's ID and output folder by ``name_key``, except
         object ``skip``'s."""
-        return {cb.name_key(name): name
-                for i, e in enumerate(self.entries) if i != skip
-                for name in (e.obj.get('id'), manifest.object_prefix(e.obj))
-                if name}
+        objs = [e.obj for i, e in enumerate(self.entries) if i != skip]
+        return _names_used([*objs, *self.split])
 
     def known_groups(self) -> List[str]:
         return list(dict.fromkeys(
@@ -382,14 +395,20 @@ class Session:
 
 
 def add_variants(session: Session, obj: Dict, paths: Sequence[Path]) -> None:
-    """Add OBJ files to ``obj`` as variants with proposed IDs."""
+    """Add OBJ files to ``obj`` as variants with proposed IDs, and the credit,
+    date and background color given for new files where they differ."""
     taken = [v['suffix'] for v in obj['variants'] if v.get('suffix')]
     suffixes = cb.propose_suffixes(paths, session.files(obj), taken)
-    obj['variants'] += [
-        cb.build_variant(s, cb.config_obj_path(p, session.data_root))
+    own = {k: session.defaults[k] for k in _SCAN_FIELDS
+           if session.defaults.get(k) and session.defaults[k] != obj.get(k)}
+    obj['variants'] += [cb.ordered_variant({
+        **cb.build_variant(s, cb.config_obj_path(p, session.data_root)), **own})
         for s, p in zip(suffixes, paths)]
     print(f'Added to {_id(obj)}: variant{"" if len(paths) == 1 else "s"} '
           f'{", ".join(suffixes)}.')
+    if obj.get('nodataFill') and not session.defaults.get('nodataFill'):
+        print(f"  Uses {_id(obj)}'s background color, {obj['nodataFill']}. If "
+              "that's wrong for this scan, edit the variant.")
 
 
 def load(path: Path, *, force: bool = False) -> List[Entry]:
@@ -500,7 +519,71 @@ def save(session: Session, ui: Optional[LineUI] = None) -> bool:
     print(f'Saved {session.path} ({_count(len(session.entries), "object")}). '
           f'To build the viewer files, run:\n'
           f'  preppy -i {session.path} -o out/{root}')
+    steps = _cleanup_steps(session.loaded, session.config)
+    if steps:
+        print('\nIf you already built this config, some of that output is out '
+              'of date:\n' + '\n'.join(steps))
     return True
+
+
+def _cleanup_steps(loaded: Sequence[Mapping],
+                   final: Sequence[Mapping]) -> List[str]:
+    """What to do about output built from the config as it was ``loaded``, now
+    that it's ``final``. Comparing the two, rather than following each change,
+    keeps an ID or folder that another object has taken over."""
+    def outputs(config):
+        """Object IDs, folders, variant files and variant links."""
+        ids, folders, files, links = {}, {}, {}, {}
+        for obj in config:
+            if not obj.get('id'):
+                continue  # never built
+            folder = manifest.object_prefix(obj)
+            ids[obj['id']] = folders[folder] = None
+            for var in obj['variants']:
+                files[folder, f'{folder}/{folder}_{var.get("suffix")}.*'] = None
+                links[obj['id'], var.get('suffix')] = None
+        return ids, folders, files, links
+
+    ids, folders, files, links = outputs(loaded)
+    new_ids, new_folders, new_files, new_links = outputs(final)
+
+    # A change of capitalization only is the same file on macOS and Windows,
+    # so deleting the "old" one after rebuilding would delete the new one.
+    def changed(old, new):
+        kept = {n.casefold() for n in new}
+        return ([o for o in old if o.casefold() not in kept],
+                [o for o in old if o.casefold() in kept and o not in new])
+
+    gone, recased = changed(folders, new_folders)
+    gone_files, recased_files = changed(
+        [name for folder, name in files if folder in new_folders],
+        [name for _, name in new_files])
+    gone_ids = [i for i in ids if i not in new_ids]
+    dead_links = [f'?object={i}' for i in gone_ids] + [
+        f'?object={i}&variant={v}' for i, v in links
+        if i in new_ids and (i, v) not in new_links]
+
+    steps = []
+
+    def step(text, names):
+        if names:
+            steps.append(textwrap.fill(f'{text} {", ".join(names)}', 76,
+                                       initial_indent='  - ',
+                                       subsequent_indent='    ',
+                                       break_on_hyphens=False,
+                                       break_long_words=False))
+    step('Before rebuilding, move these out of your output, or macOS and '
+         'Windows keep the old capitalization:',
+         [f'{f}/' for f in recased] + recased_files)
+    step('After rebuilding, delete from your output:', [f'{f}/' for f in gone])
+    step('Rebuild with preppy --prune to delete these (or delete them yourself '
+         'if you build with --no-hash-names):', gone_files)
+    step('Viewer links that stop working:', dead_links)
+    if steps:
+        steps.append('  - To update a catalog with the rebuilt output:\n'
+                     '      preppy-merge-items <rebuilt output>/ --update '
+                     '<catalog>/' + ''.join(f' --remove {i}' for i in gone_ids))
+    return steps
 
 
 # --- Main menu ----------------------------------------------------------------
@@ -621,12 +704,13 @@ def menu(session: Session, ui: LineUI) -> bool:
     while True:
         show_objects(session)
         action = _menu_choice(ui, MAIN_MENU,
-                              _choice('add edit group remove save quit'), 'q')
+                              _choice('add edit group move remove save '
+                                      'quit'), 'q')
         if action == 'q':
             if not session.changed or _yes(
                     ui, 'Quit without saving', leaving=True):
                 return False
-        elif action in ('e', 'g', 'r') and not session.entries:
+        elif action in ('e', 'g', 'm', 'r') and not session.entries:
             print('There are no objects yet: add OBJ files with A.')
         elif action == 's':
             with _ctrl_c_goes_back():
@@ -635,7 +719,7 @@ def menu(session: Session, ui: LineUI) -> bool:
         elif action:
             with _ctrl_c_goes_back():
                 {'a': _menu_add, 'e': _menu_edit, 'g': group_objects,
-                 'r': _menu_remove}[action](session, ui)
+                 'm': move_objects, 'r': _menu_remove}[action](session, ui)
 
 
 def _menu_add(session: Session, ui: LineUI) -> None:
@@ -680,6 +764,120 @@ def _menu_remove(session: Session, ui: LineUI) -> None:
         print(f'Removed {_count(len(picked), "object")}.')
 
 
+#: Details that belong to each scan, so a move never changes them. Objects can
+#: have them too, as the default for their variants.
+_SCAN_FIELDS = {'credit': 'credit line', 'date': 'capture date',
+                'nodataFill': 'background color'}
+#: Details a move loses, because a variant has no place for them.
+_LOST_FIELDS = {'title': 'title', 'titles': 'translated titles',
+                'subtitle': 'subtitle', 'inventory': 'inventory number'}
+
+
+def move_objects(session: Session, ui: LineUI) -> None:
+    """Turn objects into variants of another, for files that were grouped
+    wrongly when they were added."""
+    if len(session.entries) < 2:
+        print('There is no other object to move this one into.')
+        return
+    picked = _pick_objects(session, ui, 'Objects to turn into variants of '
+                                        'another object')
+    if not picked:
+        return
+    order = display_order(session)
+
+    def other_object(value):
+        i = order[_number(len(order))(value)]
+        if i in picked:
+            raise ValueError("That's one of the objects being moved.")
+        return i
+    target_index = ui.ask(f'Object to move them into [1-{len(order)}]',
+                          convert=other_object)
+    if target_index is None:
+        return
+    target = session.entries[target_index].obj
+    objs = [session.entries[i].obj for i in picked]
+    units = target.get('units') or manifest.DEFAULT_UNITS
+    for obj in objs:
+        theirs = obj.get('units') or manifest.DEFAULT_UNITS
+        if theirs != units:
+            print(f"Can't move {_id(obj)}: it's measured in {theirs} and "
+                  f'{_id(target)} in {units}, and an object has only one unit.')
+            return
+    lost = [f'{_id(o)}: {label}' for o in objs
+            for k, label in _LOST_FIELDS.items()
+            if o.get(k) and not (k == 'title' and o[k] == o.get('id'))]
+    if lost:
+        print("These will be lost, because variants can't have them:\n  "
+              + '\n  '.join(lost))
+        if not _yes(ui, 'Move anyway'):
+            return
+
+    # Ask every question before changing anything, so Ctrl-C undoes the move.
+    taken = _suffixes_used(target['variants'])
+    moved = []
+    for obj, name in zip(objs, _names_apart(objs, target)):
+        for var in obj['variants']:
+            print(f'\n{var["obj"]}')
+            named = _ask_variant_names(
+                var, _moved_suffix(obj, var, name, taken), taken, ui)
+            taken.update(_suffixes_used([named]))
+            moved.append((obj, named))
+    _keep_from_spreading(target, objs)
+    target['variants'] += [_moved_variant(obj, var, target)
+                           for obj, var in moved]
+    session.entries[target_index].obj = cb.ordered_object(target)
+    session.entries = [e for i, e in enumerate(session.entries)
+                       if i not in picked]
+    session.changed = True
+    print(f'Moved {", ".join(_id(o) for o in objs)} into {_id(target)}, which '
+          f'now has {_count(len(target["variants"]), "variant")}. If its own '
+          'ID, title\nor variant IDs no longer fit, change them with E.')
+
+
+def _keep_from_spreading(target: Dict, objs: Sequence[Mapping]) -> None:
+    """Move ``target``'s credit, date or background color onto its own
+    variants, when one of ``objs`` has none and would otherwise take it on."""
+    moved = []
+    for key, label in _SCAN_FIELDS.items():
+        if key in target and any(key not in o and key not in v
+                                 for o in objs for v in o['variants']):
+            value = target.pop(key)
+            for n, v in enumerate(target['variants']):
+                target['variants'][n] = cb.ordered_variant({key: value, **v})
+            moved.append(label)
+    if moved:
+        print('\n' + textwrap.fill(
+            f"{_id(target)}'s {' and '.join(moved)} now "
+            f'{"belongs" if len(moved) == 1 else "belong"} to the variants it '
+            'already had, so what moves in keeps its own. To change one, edit '
+            'the variant.', 76))
+
+
+def _names_apart(objs: Sequence[Mapping], target: Mapping) -> List[str]:
+    """What sets each object's ID apart from the others' and ``target``'s:
+    ``ir`` for ``frag01_ir`` moving into ``frag01_rgb``."""
+    return cb.strip_shared_prefix([_id(o) for o in [*objs, target]])[:-1]
+
+
+def _moved_suffix(obj: Mapping, var: Mapping, name: str,
+                  taken: Mapping[str, str]) -> str:
+    """The variant ID proposed for ``var`` in its new object: its own, unless
+    that's taken or only repeats the ID of the object it comes from."""
+    own = var.get('suffix')
+    if len(obj['variants']) == 1 and (
+            not own or own == obj.get('id') or cb.name_key(own) in taken):
+        own = cb.slugify(name, 'variant')
+    return cb.unused_name(own or 'variant', taken)
+
+
+def _moved_variant(obj: Mapping, var: Mapping, target: Mapping) -> Dict:
+    """``var`` for its new object, keeping what it got from its old one."""
+    kept = {k: obj[k] for k in (*_SCAN_FIELDS, 'description')
+            if k in obj and k not in var
+            and (k not in target or obj[k] != target[k])}
+    return cb.ordered_variant({**var, **kept, 'default': None})
+
+
 def _summary(obj: Mapping) -> str:
     return f'{_id(obj)}: {_listing_name(obj)}'
 
@@ -710,6 +908,9 @@ def group_objects(session: Session, ui: LineUI) -> None:
 
 # --- Object editor --------------------------------------------------------------
 
+_COLOR_NOTE = (f'hex, or "{OFF}"; painted over so it doesn\'t bleed into the '
+               'edges')
+
 #: The editor's fields, numbered from 1: (key, label, note, required).
 FIELDS = (
     ('id', 'Object ID', 'links, and output names unless the folder is set',
@@ -724,14 +925,32 @@ FIELDS = (
     ('description', 'Description', None, False),
     ('credit', 'Credit line', 'copyright or attribution', False),
     ('date', 'Capture date', 'e.g. 2026-01-31', False),
-    ('nodataFill', 'Texture background color', 'hex; painted over so it '
-                                               "doesn't bleed into the edges",
-     False),
+    ('nodataFill', 'Texture background color', _COLOR_NOTE, False),
+)
+
+#: The same for a variant. One left empty uses the object's, if it has one.
+VARIANT_FIELDS = (
+    ('suffix', 'Variant ID', 'used in file names and links', True),
+    ('label', 'Variant name', "shown in the viewer's switcher", False),
+    ('credit', 'Credit line', 'copyright or attribution', False),
+    ('date', 'Capture date', 'e.g. 2026-01-31', False),
+    ('method', 'Imaging method', None, False),
+    ('description', 'Description', None, False),
+    ('nodataFill', 'Texture background color', _COLOR_NOTE, False),
 )
 
 
+def _value_text(entry: Mapping, key: str) -> str:
+    value = entry.get(key)
+    if key == 'nodataFill' and key in entry and value is None:
+        return OFF
+    if isinstance(value, Mapping):
+        return '(a translation per language; edit it in the file)'
+    return str(value) if value else '-'
+
+
 def _shown(obj: Mapping, key: str) -> str:
-    """A field's value as the editor shows it."""
+    """An object's field as the editor shows it."""
     value = obj.get(key)
     if key == 'prefix' and not value:
         return f'{_id(obj)} (same as the ID)'
@@ -739,18 +958,29 @@ def _shown(obj: Mapping, key: str) -> str:
         return cb.format_group(value) or '-'
     if key == 'shortTitle' and not value and obj.get('group'):
         return f'{obj.get("title", "")} (same as the title)'
-    if key == 'nodataFill' and key in obj and value is None:
-        return 'off (null in the file)'
-    if isinstance(value, Mapping):
-        return '(a translation per language; edit it in the file)'
-    return str(value) if value else '-'
+    text = _value_text(obj, key)
+    own = sum(key in v for v in obj['variants'])
+    if own and key in (*_SCAN_FIELDS, 'description'):
+        text += f' ({_count(own, "variant")} set separately: see V)'
+    return text
+
+
+def _shown_for_variant(obj: Mapping, var: Mapping, key: str) -> str:
+    """A variant's field as the editor shows it, with what it inherits."""
+    if key not in var and key in obj and key in (*_SCAN_FIELDS, 'description'):
+        return f"{_value_text(obj, key)} (the object's)"
+    return _value_text(var, key)
+
+
+def _show_fields(fields: Sequence, shown: Callable[[str], str]) -> None:
+    width = max(len(label) for _, label, _, _ in fields)
+    for n, (key, label, _, _) in enumerate(fields, 1):
+        print(f'  {n:>2}) {label:<{width}}  {shown(key)}')
 
 
 def show_object(obj: Mapping) -> None:
     _heading(f'Editing {_id(obj)}')
-    width = max(len(label) for _, label, _, _ in FIELDS)
-    for n, (key, label, _, _) in enumerate(FIELDS, 1):
-        print(f'  {n:>2}) {label:<{width}}  {_shown(obj, key)}')
+    _show_fields(FIELDS, lambda key: _shown(obj, key))
     print('Variants (* opens first):')
     _show_variants(obj)
 
@@ -769,6 +999,7 @@ def edit_object(session: Session, index: int, ui: LineUI) -> None:
     """The editor for object ``index``: edits a copy, kept on Accept."""
     entry = session.entries[index]
     obj = copy.deepcopy(entry.obj)
+    session.split = []
     prompt = (f'Field to edit [1-{len(FIELDS)}], [V]ariants, [A]ccept, or '
               f'[C]ancel? ')
     while True:
@@ -777,9 +1008,9 @@ def edit_object(session: Session, index: int, ui: LineUI) -> None:
                               _choice('variants accept cancel', len(FIELDS)),
                               'c')
         if action == 'c':
-            if obj == entry.obj:
-                return
-            if _yes(ui, 'Discard your changes to this object', leaving=True):
+            if obj == entry.obj or _yes(
+                    ui, 'Discard your changes to this object', leaving=True):
+                session.split = []
                 return
         elif action == 'a':
             trial = [obj if i == index else e.obj
@@ -792,6 +1023,9 @@ def edit_object(session: Session, index: int, ui: LineUI) -> None:
             if obj != entry.obj:
                 entry.obj = cb.ordered_object(obj)
                 session.changed = True
+            session.entries[index + 1:index + 1] = [
+                Entry(o) for o in session.split]
+            session.split = []
             return
         elif action == 'v':
             _edit_variants(session, index, obj, ui)
@@ -800,13 +1034,31 @@ def edit_object(session: Session, index: int, ui: LineUI) -> None:
                 _edit_field(session, index, obj, FIELDS[action], ui)
 
 
-def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
+def _ask_field(entry: Dict, spec, ui: LineUI,
+               convert: Optional[Callable] = None) -> None:
+    """Ask for and set a field that needs nothing but its own value."""
     key, label, note, required = spec
-    message = f'{label} ({note})' if note else label
-    current = obj.get(key)
-    if isinstance(current, Mapping):
+    if isinstance(entry.get(key), Mapping):
         print(f'{label} has a translation per language; edit it in the file.')
         return
+    color = key == 'nodataFill'
+    value = ui.ask(f'{label} ({note})' if note else label,
+                   None if _value_text(entry, key) == '-'
+                   else _value_text(entry, key), required=required,
+                   convert=_color if color else convert)
+    if color and value == OFF:
+        entry[key] = None
+    else:
+        _set(entry, key, value)
+
+
+def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
+    key, label, note, required = spec
+    if key not in ('id', 'prefix', 'title', 'group', 'shortTitle'):
+        _ask_field(obj, spec, ui)
+        return
+    message = f'{label} ({note})' if note else label
+    current = obj.get(key)
     convert, completions = None, ()
     default = str(current) if current else None
     taken = session.taken(skip=index)
@@ -822,8 +1074,6 @@ def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
         default = current or (cb.propose_short_title(obj.get('title') or '',
                                                      obj.get('group'))
                               if obj.get('group') else None)
-    elif key == 'nodataFill':
-        convert = _hex_color
 
     value = ui.ask(message, default, required=required, convert=convert,
                    completions=completions)
@@ -833,8 +1083,6 @@ def _edit_field(session: Session, index: int, obj: Dict, spec, ui: LineUI):
     if key == 'title':
         _retitle(obj, value)
         return
-    if key == 'nodataFill' and value is None and current is None:
-        return  # keep a null, which isn't the same as no color set
     if key == 'prefix' and value == obj.get('id'):
         value = None  # the same as the ID: no prefix needed
     if key == 'shortTitle' and value == obj.get('title'):
@@ -858,45 +1106,23 @@ def _note_rename(original: Optional[Mapping], obj: Mapping) -> None:
     nothing changes."""
     if original is None or not original.get('id'):
         return
-    old_id, new_id = original['id'], obj.get('id')
     old_folder = manifest.object_prefix(original)
     new_folder = manifest.object_prefix(obj)
     changes = []
     if new_folder != old_folder:
         changes.append(f'output folder and files: {old_folder}/ -> '
                        f'{new_folder}/')
-    if new_id != old_id:
-        changes.append(f'viewer links: ?object={old_id} -> ?object={new_id}')
+    if obj.get('id') != original['id']:
+        changes.append(f'viewer links: ?object={original["id"]} -> '
+                       f'?object={obj.get("id")}')
+    _print_changes('object', changes)
+
+
+def _print_changes(what: str, changes: Sequence[str]) -> None:
     if changes:
-        print("  Note: this changes the object's\n"
+        print(f"  Note: this changes the {what}'s\n"
               + ''.join(f'    - {c}\n' for c in changes)
-              + _rename_steps(old_id, new_id, old_folder, new_folder))
-
-
-def _rename_steps(old_id: str, new_id: str, old_folder: str,
-                  new_folder: str) -> str:
-    """What to do after renaming an object, for its rename note."""
-    # A change of capitalization only is the same folder on macOS and
-    # Windows, so deleting the "old" one would delete the new one.
-    moved = old_folder.casefold() != new_folder.casefold()
-    steps = 'After rebuilding, '
-    if not moved and old_folder != new_folder:
-        steps = (f'Before rebuilding, move {old_folder}/ out of your output, '
-                 f'or macOS and Windows keep the old capitalization. '
-                 + steps)
-    if moved:
-        steps += f'delete {old_folder}/ from your output, and '
-    command = 'preppy-merge-items <rebuilt output>/ --update <catalog>/'
-    if new_id != old_id:
-        steps += 'replace the object in a catalog with:'
-        command += f' --remove {old_id}'
-    else:
-        steps += 'update a catalog with:'
-    text = ('Output you already built, and any catalog you merged it into, '
-            'still use the old name. ' + steps)
-    return (textwrap.fill(text, 76, initial_indent='  ',
-                          subsequent_indent='  ')
-            + f'\n    {command}')
+              + "  If you've built it before, saving shows what to clean up.")
 
 
 def _edit_variants(session: Session, index: int, obj: Dict, ui: LineUI):
@@ -909,12 +1135,12 @@ def _edit_variants(session: Session, index: int, obj: Dict, ui: LineUI):
         return ids[0] if len(ids) == 1 else None
 
     while True:
-        prompt = (f'Variant to edit [1-{len(variants)}], [A]dd, [R]emove, '
-                  f'[D]efault (which opens first), or [B]ack? ')
+        prompt = (f'Variant to edit [1-{len(variants)}], [A]dd, [M]ove out, '
+                  f'[R]emove, [D]efault (which opens first), or [B]ack? ')
         _heading(f'Variants of {_id(obj)} (* opens first)')
         _show_variants(obj)
         action = _menu_choice(ui, prompt,
-                              _choice('add remove default back',
+                              _choice('add move remove default back',
                                       len(variants)), 'b')
         if action == 'b':
             return
@@ -922,22 +1148,24 @@ def _edit_variants(session: Session, index: int, obj: Dict, ui: LineUI):
             if action == 'a':
                 used = {p for i, e in enumerate(session.entries)
                         for p in session.files(obj if i == index else e.obj)}
+                used.update(p for o in session.split for p in session.files(o))
 
                 def add(inputs):
                     new = session.new_files(inputs, used)
                     if new:
                         add_variants(session, obj, new)
                 _ask_files(ui, add)
+            elif action == 'm':
+                _move_out(session, index, obj, ui)
             elif action == 'r':
-                _remove_variant(variants, loaded_id, ui)
+                _remove_variant(variants, ui)
             elif action == 'd':
                 _pick_default(variants, ui)
             elif action is not None:
                 _edit_variant(obj, action, loaded_id(variants[action]), ui)
 
 
-def _remove_variant(variants: List[Dict], loaded_id: Callable,
-                    ui: LineUI) -> None:
+def _remove_variant(variants: List[Dict], ui: LineUI) -> None:
     if len(variants) < 2:
         print('An object needs at least one variant. To remove the whole '
               'object, use Remove in the main menu.')
@@ -948,13 +1176,103 @@ def _remove_variant(variants: List[Dict], loaded_id: Callable,
         return
     var = variants.pop(n)
     print(f'Removed variant {var.get("suffix") or "?"}.')
-    if var.get('default'):
+    _keep_a_default([var], variants)
+
+
+def _keep_a_default(removed: Sequence[Mapping], variants: List[Dict]) -> None:
+    """Choose a new default variant if it was among ``removed``."""
+    if any(v.get('default') for v in removed):
         variants[0] = cb.ordered_variant({**variants[0], 'default': True})
         print(f'{variants[0].get("suffix") or "?"} now opens first.')
-    if loaded_id(var):
-        print('  Note: output you already built keeps its files. After '
-              'rebuilding,\n  preppy --prune removes them (unless you build '
-              'with --no-hash-names).')
+
+
+def _move_out(session: Session, index: int, obj: Dict, ui: LineUI) -> None:
+    """Turn some of ``obj``'s variants into one new object, which is added
+    when the edits to ``obj`` are accepted."""
+    variants = obj['variants']
+    if len(variants) < 2:
+        print('It has only one variant, so there is nothing to move out.')
+        return
+    picked = ui.pick_many(
+        'Variants to move out into one new object',
+        [f'{v.get("suffix") or "?"}: {v["obj"]}' for v in variants])
+    if not picked:
+        return
+    if len(picked) == len(variants):
+        print(f'Leave at least one variant in {_id(obj)}.')
+        return
+    files = session.files(obj)
+    taken = {**session.taken(skip=index), **_names_used([obj])}
+    object_id = ui.ask(
+        'Object ID for the new object',
+        cb.unused_name(_split_id([files[n] for n in picked],
+                                 [f for n, f in enumerate(files)
+                                  if n not in picked]), taken),
+        required=True, convert=_url_safe(taken, 'Object ID',
+                                         'by another object'))
+    moved = [variants[n] for n in picked]
+    used, named = {}, []
+    for var, suffix in zip(moved, _split_suffixes(
+            moved, [files[n] for n in picked])):
+        print(f'\n{var["obj"]}')
+        named.append(_ask_variant_names(var, suffix, used, ui))
+        used.update(_suffixes_used(named))
+    session.split.append(_split_object(object_id, obj, named))
+    variants[:] = [v for n, v in enumerate(variants) if n not in picked]
+    print(f'{object_id} will be an object of its own, with '
+          f'{_count(len(moved), "variant")}, once you accept your changes to '
+          f'{_id(obj)}.')
+    _keep_a_default(moved, variants)
+    _share_with_object(obj, _SCAN_FIELDS)
+
+
+def _split_id(files: Sequence[Path], others: Sequence[Path]) -> str:
+    """The object ID proposed for ``files``: their folder's name if none of
+    ``others`` is in it, else what their file names have in common."""
+    folders = {f.parent for f in files}
+    if len(folders) == 1 and not folders & {f.parent for f in others}:
+        name = files[0].parent.name
+    else:
+        stems = [f.stem for f in files]
+        own = cb.strip_shared_prefix(stems)[0] if len(stems) > 1 else ''
+        name = stems[0][:len(stems[0]) - len(own)].rstrip('_-. ') or stems[0]
+    return cb.slugify(name, 'object')
+
+
+def _split_suffixes(variants: Sequence[Mapping],
+                    files: Sequence[Path]) -> List[Optional[str]]:
+    """Variant IDs proposed for ``variants`` in their new object: their own,
+    but when those came from the file names, without what is now the object's
+    name."""
+    ids = [v.get('suffix') for v in variants]
+    if all(i and f.stem.endswith(i) for i, f in zip(ids, files)):
+        return cb.strip_shared_prefix(ids)
+    return ids
+
+
+def _split_object(object_id: str, source: Mapping,
+                  variants: Sequence[Mapping]) -> Dict:
+    """A new object holding ``variants`` of ``source``, in the same catalog
+    group and with the same units, credit, date and background color."""
+    variants = [dict(v, default=True if n == 0 else None)
+                for n, v in enumerate(variants)]
+    obj = {'id': object_id, 'title': object_id, 'group': source.get('group'),
+           'variants': [cb.ordered_variant(v) for v in variants],
+           **{k: source[k] for k in ('units', *_SCAN_FIELDS) if k in source}}
+    _share_with_object(obj, (*_SCAN_FIELDS, 'description'))
+    if obj['group']:
+        obj['shortTitle'] = _short_title(obj, obj['group'])
+    return cb.ordered_object(obj)
+
+
+def _share_with_object(obj: Dict, keys: Iterable[str]) -> None:
+    """Set on ``obj`` itself each value its variants all have the same of."""
+    variants = obj['variants']
+    for key in keys:
+        if all(key in v and v[key] == variants[0][key] for v in variants):
+            obj[key] = variants[0][key]
+            for v in variants:
+                del v[key]
 
 
 def _pick_default(variants: List[Dict], ui: LineUI) -> None:
@@ -970,37 +1288,52 @@ def _pick_default(variants: List[Dict], ui: LineUI) -> None:
         variants[n] = cb.ordered_variant(v)
 
 
-def _edit_variant(obj: Dict, n: int, old: Optional[str], ui: LineUI) -> None:
-    """Ask for variant ``n``'s ID and name. ``old`` is the ID it was loaded
-    with, for the rename note."""
-    variants = obj['variants']
-    var = variants[n]
-    taken = {cb.name_key(v['suffix']): v['suffix']
-             for i, v in enumerate(variants) if i != n and v.get('suffix')}
-    suffix = ui.ask('Variant ID (used in file names and links)',
-                    var.get('suffix'), required=True,
+def _suffixes_used(variants: Iterable[Mapping]) -> Dict[str, str]:
+    return {cb.name_key(v['suffix']): v['suffix']
+            for v in variants if v.get('suffix')}
+
+
+def _ask_variant_names(var: Mapping, suffix: Optional[str],
+                       taken: Dict[str, str], ui: LineUI) -> Dict:
+    """``var`` with the ID and name answered, proposing ``suffix`` as its ID."""
+    suffix = ui.ask('Variant ID (used in file names and links)', suffix,
+                    required=True,
                     convert=_url_safe(taken, 'Variant ID', 'in this object'))
     label = ui.ask("Variant name (shown in the viewer's switcher)",
                    var.get('label'))
-    var['suffix'] = suffix
-    _set(var, 'label', label)
-    variants[n] = cb.ordered_variant(var)
-    if old and old != suffix:
-        folder = manifest.object_prefix(obj)
-        if old.casefold() == suffix.casefold():
-            cleanup = (f'Before rebuilding, delete {folder}_{old}.* from your '
-                       f'output, or macOS and Windows keep the old '
-                       f'capitalization.')
-        else:
-            cleanup = ('After rebuilding, preppy --prune removes the old files '
-                       '(unless you build with --no-hash-names).')
-        print(f"  Note: this changes the variant's\n"
-              f'    - files: {folder}_{old}.* -> {folder}_{suffix}.*\n'
-              f'    - viewer links: &variant={old} -> &variant={suffix}\n'
-              + textwrap.fill(f'{cleanup} To update a catalog, merge the '
-                              f'rebuilt output into it with '
-                              f'preppy-merge-items --update.', 76,
-                              initial_indent='  ', subsequent_indent='  '))
+    return cb.ordered_variant({**var, 'suffix': suffix, 'label': label})
+
+
+def _edit_variant(obj: Dict, n: int, old: Optional[str], ui: LineUI) -> None:
+    """The editor for variant ``n``. ``old`` is the ID it was loaded with, for
+    the rename note."""
+    variants = obj['variants']
+    prompt = f'Field to edit [1-{len(VARIANT_FIELDS)}], or [B]ack? '
+    while True:
+        var = variants[n]
+        _heading(f'Variant {var.get("suffix") or "?"} of {_id(obj)}')
+        print(f'  {var["obj"]}')
+        _show_fields(VARIANT_FIELDS,
+                     lambda key: _shown_for_variant(obj, var, key))
+        action = _menu_choice(ui, prompt,
+                              _choice('back', len(VARIANT_FIELDS)), 'b')
+        if action == 'b':
+            return
+        if action is None:
+            continue
+        taken = _suffixes_used(v for i, v in enumerate(variants) if i != n)
+        with _ctrl_c_goes_back():
+            spec = VARIANT_FIELDS[action]
+            _ask_field(var, spec, ui,
+                       _url_safe(taken, 'Variant ID', 'in this object')
+                       if spec[0] == 'suffix' else None)
+            variants[n] = cb.ordered_variant(var)
+            if spec[0] == 'suffix' and old and old != var['suffix']:
+                folder = manifest.object_prefix(obj)
+                _print_changes('variant', [
+                    f'files: {folder}_{old}.* -> {folder}_{var["suffix"]}.*',
+                    f'viewer links: &variant={old} -> '
+                    f'&variant={var["suffix"]}'])
 
 
 # --- Command line -------------------------------------------------------------------
@@ -1048,8 +1381,8 @@ catalog groups, remove them, and save.''',
 
     defaults = parser.add_argument_group(
         'new objects',
-        'Values given to the objects added from OBJ files. --units is set for\n'
-        'every new object.')
+        'Values given to the files being added. Credit, date and background\n'
+        'color also apply to files added to an object already in the config.')
     defaults.add_argument('--catalog-group', metavar='TITLE',
                           help='Group they are listed under on the website, '
                                'e.g. "P.Herc. 118"; nest groups with ">", e.g. '
@@ -1071,19 +1404,25 @@ catalog groups, remove them, and save.''',
 
 
 def _check_writable(output: Path) -> None:
-    """Stop before anything else if the config can't be saved where asked."""
-    folder = output.parent
-    if not folder.is_dir():
-        raise SystemExit(f"error: can't write {output}: folder {folder} "
-                         "doesn't exist")
+    """Stop before anything else if the config can't be saved where asked. A
+    missing folder is fine: saving creates it."""
     if output.is_dir():
         raise SystemExit(f"error: can't write {output}: it's a folder. Give a "
                          'file name, such as '
                          f"{output / 'config.json'}")
+    folder = output.parent
+    existing = next(p for p in (folder, *folder.absolute().parents)
+                    if p.exists())
+    if not existing.is_dir():
+        raise SystemExit(f"error: can't write {output}: {existing} is a file, "
+                         'not a folder')
     # Saving writes a new file beside the old one, so it needs the folder too.
-    if not (os.access(folder, os.W_OK)
+    if not (os.access(existing, os.W_OK)
             and (not output.exists() or os.access(output, os.W_OK))):
         raise SystemExit(f"error: can't write {output}: permission denied")
+    if existing != folder:
+        _warn(f"Note: folder {folder} doesn't exist yet. Saving will create "
+              'it.')
 
 
 def start(args: argparse.Namespace) -> Session:
@@ -1097,6 +1436,7 @@ def start(args: argparse.Namespace) -> Session:
     session = Session(output, Path(args.data_root or '.').resolve(),
                       args.group_by, args.separator, defaults,
                       load(output, force=args.force))
+    session.loaded = [e.original for e in session.entries]
     session.changed = args.force and output.exists()
     if args.inputs:
         try:

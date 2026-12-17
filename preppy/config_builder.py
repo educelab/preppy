@@ -82,7 +82,7 @@ def _split_name(stem: str, separator: str):
     return head, tail
 
 
-def _strip_shared_prefix(stems: Sequence[str]) -> List[str]:
+def strip_shared_prefix(stems: Sequence[str]) -> List[str]:
     """Drop a prefix shared by every stem, cut back to a word boundary, so
     ``obj01_rgb`` / ``obj01_ir`` propose ``rgb`` / ``ir``."""
     if len(stems) < 2:
@@ -150,7 +150,7 @@ def group_objs(objs: Sequence[Path], group_by: str = 'folder',
         taken.add(name_key(key))
         suffixes = [s for _, s in members]
         if group_by == 'folder':
-            suffixes = _strip_shared_prefix(suffixes)
+            suffixes = strip_shared_prefix(suffixes)
         suffixes = _dedupe([slugify(s, 'variant') for s in suffixes])
         result[key] = [{'path': p, 'suffix': s}
                        for (p, _), s in zip(members, suffixes)]
@@ -162,7 +162,7 @@ def propose_suffixes(objs: Sequence[Path], beside: Sequence[Path],
     """Variant suffixes for ``objs`` joining an object that has the files in
     ``beside`` and the suffixes in ``taken``: their file names, minus any
     prefix they all share."""
-    stems = _strip_shared_prefix([p.stem for p in [*objs, *beside]])
+    stems = strip_shared_prefix([p.stem for p in [*objs, *beside]])
     names = [slugify(s, 'variant') for s in stems[:len(objs)]]
     return _dedupe([*taken, *names])[-len(names):]
 

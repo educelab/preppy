@@ -83,20 +83,28 @@ config.json: 4 objects
   2)     PHerc0118Cr02  Cr. 2  (2 variants)
   3)   PHerc0021        P.Herc. 21  (1 variant)
   4) avocado            Avocado  (1 variant)
-[A]dd OBJ files, [E]dit, [G]roup, [R]emove, [S]ave, or [Q]uit?
+[A]dd OBJ files, [E]dit, [G]roup, [M]ove, [R]emove, [S]ave, or [Q]uit?
 ```
 
 - **Add** more OBJ files or folders, sorted into objects and variants as above.
 - **Edit** one object: its fields are listed with numbers; type a number to
-  change that field, `V` to add, remove or change its variants, then `A` to
-  accept your changes or `C` to cancel them.
+  change that field, `V` to add, change, remove or move out its variants, then
+  `A` to accept your changes or `C` to cancel them.
 - **Group** puts several objects in one catalog group at once, and proposes each
   one's name in the group from its title, so `P.Herc. 118, Cr. 1` in group
   `P.Herc. 118` is listed as `Cr. 1`. Names you set yourself are kept.
+- **Move** turns objects into variants of another object. It asks for each
+  variant's ID and name. No scan's credit, capture date or background color
+  changes.
 - **Remove** objects from the config.
 - **Save** writes the config, once it has no problems, and ends. If the file
   can't be written, it asks for another file name. **Quit** ends without saving,
   after asking if there are unsaved changes.
+
+If files were grouped wrongly, **Move** puts objects together, and **Move out**
+(in an object's variants, under `V`) takes variants out into a new object. If
+everything was grouped wrongly, it's quicker to start over with the other
+`--group-by` and `--force`.
 
 To back out of any question, press Ctrl-C: it goes back to the menu you came
 from and keeps your other changes. In a menu, Ctrl-C leaves it: you're asked
@@ -118,34 +126,32 @@ value is shown in brackets, Enter keeps it, and `-` clears an optional field.
 | Catalog group | `group` | Group the object is listed under on the website, e.g. `P.Herc. 118`. Type `Collection > P.Herc. 118` to nest groups |
 | Name in group | `shortTitle` | The object's name under its group, e.g. `Cr. 1`; the title unless you set it |
 | Inventory number | `inventory` | Stored in the manifest |
-| Description | `description` | Stored in the manifest |
-| Credit line | `credit` | Stored in the manifest |
-| Capture date | `date` | Stored in the manifest |
-| Texture background color | `nodataFill` | Solid color filling the unused parts of the texture, which preppy paints over so it doesn't bleed into the edges |
+| Description* | `description` | Stored in the manifest |
+| Credit line* | `credit` | Stored in the manifest |
+| Capture date* | `date` | Stored in the manifest |
+| Texture background color* | `nodataFill` | Solid color filling the unused parts of the texture, which preppy paints over so it doesn't bleed into the edges. `off` turns off one that would otherwise apply |
 | Variant ID | `suffix` | Variant file names and links to a variant (`&variant=`) |
 | Variant name | `label` | Shown in the viewer's variant switcher |
+| Imaging method | `method` | Stored in the manifest, per variant |
 | Default variant | `"default": true` | The variant the viewer opens first |
+
+Fields marked * can be set for the object, for a variant, or both: a variant
+without its own uses the object's. The background color depends on how each model
+was made, so check it for each variant.
 
 New objects get `--catalog-group`, `--credit`, `--date`, `--nodata-fill` and
 `--units` when you pass them; preppy assumes `cm` when the units are left out.
-Some fields aren't in the menu: `titles`, and each variant's own `credit`,
-`date`, `method` and `description`. Add them to the file by hand if you need
-them; see the [schema](templates/prep-models.schema.json).
+Files added to an existing object get the credit, date and background color you
+pass. Translated titles (`titles`) aren't in the menu; add them to the file by
+hand, see the [schema](templates/prep-models.schema.json).
 
-### Renaming
+### Changing a config you've already built
 
-Changing an object's ID or output folder, or a variant's ID, renames its output
-files or changes its viewer links, and the menu notes what changes when you do
-it. Output you already built keeps the old names: rebuild, then delete the old
-object folder from your output. In a merged catalog, replace a renamed object
-with `preppy-merge-items rebuilt/ --update catalog/ --remove OLD-ID`; when only
-its folder changed, a plain `--update` is enough and removes the old folder.
-`preppy --prune` removes a renamed variant's old files (unless you build with
-`--no-hash-names`).
-
-If you only change capitalization, move the old files out of your output *before*
-rebuilding: macOS and Windows treat both names as the same file and would keep
-the old one.
+Renaming, moving or removing objects and variants changes their output files and
+viewer links. When you save, `preppy-config` compares the config with the one you
+opened and lists what to do about the output you already have: what to move away
+before rebuilding, what to delete afterwards, which viewer links stop working,
+and the `preppy-merge-items` command that updates a catalog.
 
 ### Paths and checks
 
@@ -158,7 +164,8 @@ Before opening the menu, `preppy-config`:
 - stops if an input doesn't exist or isn't an OBJ file;
 - warns about any OBJ whose material (`.mtl`) or texture file is missing, since
   preppy will fail on it until it's fixed;
-- stops if the config file can't be written there, so you don't lose your work;
+- stops if the config file can't be written there, so you don't lose your work (a
+  missing folder is created when you save);
 - stops if an existing config file has problems the menu can't fix, such as a
   misspelled field; fix those in a text editor first;
 - notes any other problems in it, which you can fix from the menu before saving.
