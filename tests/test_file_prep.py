@@ -178,7 +178,8 @@ def test_objects_dir_accepts_relative_folders(text, expected):
 
 
 @pytest.mark.parametrize('text', ['..', 'a/../b', 'a//b', 'my objects', 'C:x',
-                                  'tmp', 'TMP/x'])
+                                  'tmp', 'TMP/x', 'index.json',
+                                  'Index.JSON/x'])
 def test_objects_dir_refuses_others(text):
     with pytest.raises(file_prep.argparse.ArgumentTypeError):
         file_prep.objects_dir(text)

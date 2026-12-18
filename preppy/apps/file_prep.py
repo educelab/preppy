@@ -293,6 +293,9 @@ def objects_dir(text: str) -> str:
         raise argparse.ArgumentTypeError(
             'tmp is where preppy keeps its intermediate files; use another '
             'folder')
+    if parts and parts[0].casefold() == 'index.json':
+        raise argparse.ArgumentTypeError(
+            'index.json is the catalog preppy writes; use another folder')
     return '/'.join(parts)
 
 
