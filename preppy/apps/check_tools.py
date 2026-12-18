@@ -48,6 +48,18 @@ def main():
                   else f'run: npm install --prefix {assemble.NODE_DIR}')
         print(f'  [{mark:>7}] embed helper deps: {detail}')
 
+    # ETC1S (the default mode) is refused without the encoder fix (preppy#5).
+    fix_ok = True
+    if 'ktx' in statuses and statuses['ktx'].found:
+        from preppy import texture
+        fix_ok = texture.ktx_has_encoder_fix()
+        mark = 'OK' if fix_ok else 'NO FIX'
+        detail = (f'{texture.REQUIRED_KTX_PATCH} declared' if fix_ok else
+                  f'{tools.KTX_PATCHES_ENV} lacks {texture.REQUIRED_KTX_PATCH}; '
+                  'preppy will refuse ETC1S (use the preppy container, '
+                  '--ktx2-mode uastc, or --allow-unpatched-ktx)')
+        print(f'  [{mark:>7}] ktx ETC1S encoder fix (preppy#5): {detail}')
+
     # Optional model-preview render toolchain. Informational only: 'SKIP' (not a
     # failure) when unavailable, since the thumbnail falls back to a texture crop.
     if check_preview:
@@ -56,7 +68,7 @@ def main():
         mark = 'OK' if ok else 'SKIP'
         print(f'  [{mark:>7}] model preview (optional): {detail}')
 
-    all_ok = deps_ok and all(st.ok for st in statuses.values())
+    all_ok = deps_ok and fix_ok and all(st.ok for st in statuses.values())
     if not all_ok:
         sys.stdout.flush()
         print('\nSome tools are missing or too old. See the README for install '

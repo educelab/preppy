@@ -114,3 +114,47 @@ def test_require_raises_with_all_problems(monkeypatch):
         assert 'ktx' in str(e) and 'gltfpack' in str(e)
     else:  # pragma: no cover
         raise AssertionError('require() should have raised')
+
+
+def test_ktx_patches_parses_env(monkeypatch):
+    # The preppy container declares the KTX-Software patches it built with
+    # (preppy#5); the hash and the unpatched-ktx refusal read this.
+    monkeypatch.setenv(tools.KTX_PATCHES_ENV, ' b-patch, a-patch  b-patch\n')
+    assert tools.ktx_patches() == ('a-patch', 'b-patch')
+    monkeypatch.delenv(tools.KTX_PATCHES_ENV)
+    assert tools.ktx_patches() == ()
+
+
+@pytest.mark.parametrize('text, release', [
+    ('ktx version: v5.0.0-rc2~3', (5, 0, 0, 2)),
+    ('v5.0.0-rc2-66-gc61ff9d', (5, 0, 0, 2)),
+    ('ktx version: v5.0.0', (5, 0, 0, tools.KTX_FINAL)),
+    ('4.4.2', (4, 4, 2, tools.KTX_FINAL)),
+    ('no version here', None),
+])
+def test_parse_ktx_release(text, release):
+    assert tools.parse_ktx_release(text) == release
+
+
+def test_ktx_releases_sort_in_release_order():
+    order = ['v5.0.0-rc2', 'v5.0.0-rc3', 'v5.0.0', 'v5.0.1-rc1', 'v5.0.1']
+    parsed = [tools.parse_ktx_release(v) for v in order]
+    assert parsed == sorted(parsed)
+
+
+@pytest.mark.parametrize('declared, mark, code', [
+    ('basisu-etc1-optimizer-double-average', 'OK', 0),
+    ('', 'NO FIX', 1),
+])
+def test_check_tools_reports_the_encoder_fix(monkeypatch, capsys, declared, mark, code):
+    # A ktx without the fix is refused for ETC1S, so the report must say so
+    # instead of showing everything OK (review on #6).
+    from preppy.apps import check_tools
+    monkeypatch.setenv(tools.KTX_PATCHES_ENV, declared)
+    status = ToolStatus(spec=tools.TOOLS['ktx'], found=True, path='/x/ktx',
+                        version=(5, 0, 0), version_str='5.0.0', version_ok=True)
+    monkeypatch.setattr(tools, 'check_all', lambda names=None: {'ktx': status})
+    monkeypatch.setattr(sys, 'argv', ['preppy-check-tools', 'ktx'])
+    assert check_tools.main() == code
+    out = capsys.readouterr().out
+    assert f'[{mark:>7}] ktx ETC1S encoder fix' in out

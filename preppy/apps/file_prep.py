@@ -57,6 +57,51 @@ def tool_versions() -> Dict[str, str]:
     return {n: st.version_str for n, st in statuses.items() if st.version_str}
 
 
+def ktx2_hash_config(mode: str) -> Dict[str, object]:
+    """Extra content-hash config for the KTX2 ``mode``.
+
+    Only ETC1S adds keys: its codec options and the declared ``ktx`` patches,
+    which change its output (preppy#5). UASTC adds none, so its asset names stay
+    as they were and don't depend on whether a patched ``ktx`` is installed.
+    """
+    if mode != 'etc1s':
+        return {}
+    return {'ktx2_codec_args': texture.ktx2_codec_args(mode),
+            'ktx_patches': list(tools.ktx_patches())}
+
+
+def check_texture(png: Path, ktx2: Path, *, suffix: str, material: str,
+                  tmp_dir: Path, on_defect: str) -> None:
+    """Run the texture gate (preppy#5) on one encoded texture.
+
+    ``on_defect`` (``fail`` | ``warn``) applies both to a defect and to a check
+    that can't run, so a ``warn`` batch is never stopped by the check.
+    """
+    where = f'variant {suffix!r}: texture {material!r}'
+    try:
+        res = texture.validate_ktx2(png, ktx2, tmp_dir=tmp_dir)
+    except (RuntimeError, ValueError, OSError) as e:
+        msg, cause = f'{where} could not be checked: {e}', e
+    else:
+        if not res.level_fractions:
+            log.warning('  %s not checked: every mip level is under %d 4x4 '
+                        'blocks', where, texture.TEXTURE_CHECK_MIN_BLOCKS)
+            return
+        if res.passed:
+            log.info('  texture-checked %s/%s: %d levels, worst %.2f%%', suffix,
+                     material, len(res.level_fractions),
+                     max(res.level_fractions) * 100)
+            return
+        lvl = res.worst_level
+        msg = (f'{where} mip level {lvl} has {res.level_fractions[lvl] * 100:.2f}% '
+               f'defective 4x4 blocks (limit {res.max_fraction * 100:g}%); see '
+               f'preppy#5')
+        cause = None
+    if on_defect == 'fail':
+        raise RuntimeError(msg) from cause
+    log.warning('  %s (continuing; --on-texture-defect warn)', msg)
+
+
 def resolve_obj_path(obj: str, data_root: Path) -> Path:
     """Resolve a config ``obj`` path (absolute, or relative to ``data_root``)."""
     p = Path(obj)
@@ -129,7 +174,13 @@ def process_variant(object_cfg: Mapping, variant: Mapping, *,
             thumb_src = png
         normalized_by_ref[Path(img).name] = png
         ktx2_by_material[name] = texture.encode_ktx2(
-            png, dst=var_tmp / f'{name}.ktx2', mode=opts.ktx2_mode)
+            png, dst=var_tmp / f'{name}.ktx2', mode=opts.ktx2_mode,
+            allow_unpatched=opts.allow_unpatched_ktx)
+        # 2b. Texture gate (preppy#5), before the asset is written.
+        if opts.texture_check:
+            check_texture(png, ktx2_by_material[name], suffix=suffix,
+                          material=name, tmp_dir=var_tmp,
+                          on_defect=opts.on_texture_defect)
 
     # 3. gltfpack -> decimated meshopt geometry glb (UVs kept "used"). Smooth
     #    vertex normals are baked from the un-quantized OBJ first (Phase 7) so the
@@ -178,6 +229,7 @@ def process_variant(object_cfg: Mapping, variant: Mapping, *,
                   'max_dim': opts.max_dim, 'nodata_fill': nodata,
                   'smooth_normals': opts.smooth_normals,
                   'force_smooth_normals': opts.force_smooth_normals}
+        config.update(ktx2_hash_config(opts.ktx2_mode))
         digest = cache.content_hash(
             hash_inputs(obj_path, material_textures), config=config,
             tool_versions=opts.tool_versions)
@@ -322,6 +374,21 @@ def _build_parser() -> argparse.ArgumentParser:
                           help='Default atlas no-data fill color (hex, # optional) '
                                'to back-fill from the nearest chart pixel '
                                '(overridden per object/variant by nodataFill)')
+    tex_opts.add_argument('--allow-unpatched-ktx', action='store_true',
+                          help='Encode ETC1S even when ktx lacks the encoder fix '
+                               '(PREPPY_KTX_PATCHES). An unpatched encoder can write '
+                               'flat grey blocks into large bright areas (preppy#5); '
+                               'the preppy container is patched')
+    tex_opts.add_argument('--texture-check', default=True,
+                          action=argparse.BooleanOptionalAction,
+                          help='Check every mip level of each encoded KTX2 against '
+                               'the same chain left uncompressed, for blocks the '
+                               'encode got wrong (default: on; needs only ktx)')
+    tex_opts.add_argument('--on-texture-defect', choices=['fail', 'warn'],
+                          default='fail',
+                          help="Action when a texture fails the check, or the "
+                               "check itself can't run: 'fail' aborts the run, "
+                               "'warn' logs and continues (default: fail)")
 
     geo_opts = parser.add_argument_group('geometry options')
     geo_opts.add_argument('-s', '--decimate-error', type=float,
@@ -435,6 +502,13 @@ def main():
     logging.basicConfig(level=logging.INFO, format='%(message)s')
 
     args = _normalize_args(_build_parser().parse_args())
+
+    # Refuse an unpatched encoder before any work starts (preppy#5).
+    if not args.allow_unpatched_ktx:
+        try:
+            texture.require_patched_ktx(args.ktx2_mode)
+        except RuntimeError as e:
+            raise SystemExit(str(e))
 
     # A per-tool wall-clock ceiling so a wedged encoder can't hang the batch;
     # 0 (or negative) disables it. Applies to every tools.run() call this run.
