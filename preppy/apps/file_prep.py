@@ -17,7 +17,7 @@ optional top-level ``index.json``. Output layout::
 
     out/
       index.json                         # optional host catalog tree
-      <prefix>/
+      <prefix>/                          # inside --objects-dir, if given
         manifest.json                    # variants[].uri = "<prefix>_<suffix>[.<hash>].glb"
         <prefix>_<suffix>[.<hash>].glb   # one self-contained glb per variant
 
@@ -41,6 +41,7 @@ from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
 from preppy import assemble, cache, geometry, manifest, preview, texture, tools
+from preppy.config_builder import ALLOWED_CHARS, URL_SAFE
 from preppy.geometry import DEFAULT_TARGET_ERROR
 from preppy.obj_helpers import _mtllibs, parse_material_textures
 
@@ -229,7 +230,9 @@ def process_object(object_cfg: Mapping, *, data_root: Path, out_dir: Path,
     if not variants:
         raise ValueError(f'object {object_id!r} declares no variants')
 
-    obj_out_dir = out_dir / prefix
+    # The object's folder, relative to out_dir: index.json links into it.
+    folder = f'{opts.objects_dir}/{prefix}' if opts.objects_dir else prefix
+    obj_out_dir = out_dir / folder
     obj_out_dir.mkdir(parents=True, exist_ok=True)
     obj_tmp = tmp_dir / prefix
 
@@ -264,19 +267,33 @@ def process_object(object_cfg: Mapping, *, data_root: Path, out_dir: Path,
         thumb_name = f'{prefix}_thumb.jpg'
         thumb_path = obj_out_dir / thumb_name
         if _render_thumbnail(default_result, thumb_path, opts):
-            thumb_rel = f'{prefix}/{thumb_name}'
+            thumb_rel = f'{folder}/{thumb_name}'
             asset_names.append(thumb_name)
 
     if opts.prune:
         removed = cache.prune(obj_out_dir, keep=asset_names,
                               keep_last=opts.prune_keep)
         if removed:
-            log.info('  pruned %d stale asset(s) from %s/', len(removed), prefix)
+            log.info('  pruned %d stale asset(s) from %s/', len(removed), folder)
 
     title = object_cfg.get('shortTitle') or man.get('title', object_id)
     return manifest.group_path(object_cfg), manifest.index_entry(
-        object_id, title, manifest_uri=f'{prefix}/manifest.json',
+        object_id, title, manifest_uri=f'{folder}/manifest.json',
         thumb=thumb_rel)
+
+
+def objects_dir(text: str) -> str:
+    """``--objects-dir``: a relative folder such as ``voyager``, or ``a/b``."""
+    parts = text.replace('\\', '/').strip('/').split('/') if text else []
+    if not all(URL_SAFE.match(p) for p in parts):
+        raise argparse.ArgumentTypeError(
+            f'{text!r} should be a relative folder whose names use only '
+            f'{ALLOWED_CHARS}, such as "voyager"')
+    if parts and parts[0].casefold() == 'tmp':
+        raise argparse.ArgumentTypeError(
+            'tmp is where preppy keeps its intermediate files; use another '
+            'folder')
+    return '/'.join(parts)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -348,6 +365,12 @@ def _build_parser() -> argparse.ArgumentParser:
                           action=argparse.BooleanOptionalAction,
                           help='Insert an inputs+config content hash into asset '
                                'filenames (served immutable). Default: on.')
+    out_opts.add_argument('--objects-dir', type=objects_dir, default='',
+                          metavar='DIR',
+                          help='Put each object folder in DIR inside the '
+                               'output, which index.json links into, e.g. '
+                               'voyager for a catalog laid out as '
+                               'voyager/<id>/ (default: the output itself)')
     out_opts.add_argument('--uri', default='',
                           help='URI prefix prepended to each variant glb name in '
                                'the manifest (default: relative, within folder)')

@@ -855,3 +855,13 @@ def test_removing_an_object_keeps_scans_in_its_folder(tmp_path):
         merge_items.merge_output_dirs([], catalog, base=catalog,
                                       remove=['B'])
     assert (catalog / 'B' / 'B_rgb.obj').is_file()
+
+
+def test_a_build_with_objects_dir_keeps_the_catalogs_layout(tmp_path):
+    # preppy --objects-dir voyager writes voyager/<id>/ and links to it.
+    site = make_site(tmp_path, ['A', 'B'])
+    new = make_output_dir(tmp_path / 'new', 'A', 'Rebuilt',
+                          subdir='voyager/A')
+    tree = merge_items.merge_output_dirs([new], site, base=site)
+    assert titles(tree) == ['Rebuilt', 'B']
+    assert folders(site) == ['voyager/A', 'voyager/B']

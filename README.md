@@ -215,6 +215,11 @@ out/
     <prefix>_thumb.jpg                # default-variant thumbnail (model preview)
 ```
 
+To match a catalog that keeps its objects one folder down, such as herc-website's
+`voyager/<id>/`, build with `--objects-dir voyager`: each object goes in
+`out/voyager/<prefix>/`, `index.json` stays in `out/` and links into it, and
+merging the build into such a catalog keeps that layout.
+
 Asset filenames carry an inputs+config content hash by default (served
 `immutable`); `manifest.json` / `index.json` keep stable names and hold the
 current hashed URIs. Useful flags:
@@ -227,6 +232,7 @@ current hashed URIs. Useful flags:
 | `--nodata-fill COLOR` | default atlas no-data fill (hex, `#` optional) to back-fill from the nearest chart pixel |
 | `--no-hash-names` | stable asset names (not cacheable `immutable`) |
 | `--data-root DIR` | root that relative `obj` paths resolve against (default: CWD) |
+| `--objects-dir DIR` | put each object folder in `DIR` inside the output (e.g. `voyager`); `index.json` links into it |
 | `--uri PREFIX` | absolute-URL prefix for manifest `uri`s |
 | `--prune` | delete hashed assets no longer referenced by a manifest |
 | `--prune-keep N` | with `--prune`, also keep the newest `N` prior generations of each variant (rollover window; default `0`) |
@@ -307,8 +313,9 @@ preppy-merge-items rebuilt/ new/ --update catalog/
 ```
 
 An object already in the catalog is replaced without `--overwrite` (that is what
-an update is), and moves if its group changed. If its folder changed, the old
-folder is deleted. Duplicate IDs *among the sources* are still an error. The
+an update is), and moves if its group changed. It goes where its build put it, so
+build with `--objects-dir` to match a catalog that keeps objects deeper, such as
+`voyager/<id>/`. If its folder changed, the old folder is deleted. Duplicate IDs *among the sources* are still an error. The
 catalog is rewritten in place, so leave out `-o`.
 
 Merging works on whole objects, not variants. If one run built an object's RGB

@@ -69,7 +69,7 @@ The `preppy` input JSON is a flat array of **objects**, validated by `templates/
 ```
 out/
   index.json                          # catalog tree for host sites (groups → objects)
-  <prefix>/
+  <prefix>/                           # in out/<--objects-dir>/ when given (e.g. voyager/)
     manifest.json                     # the scene <dri-viewer> loads (holds hashed uris)
     <prefix>_<suffix>.<hash>.glb      # one self-contained glb per variant (--hash-names default on)
     <prefix>_thumb.jpg                # default-variant thumbnail (rendered model preview; texture-crop fallback)

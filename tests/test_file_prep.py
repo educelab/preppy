@@ -166,3 +166,49 @@ def test_validate_gate_within_fractional_budget(monkeypatch, tmp_path):
     res = _run_variant(tmp_path, _stub_opts(deviation_budget=None,
                                             deviation_budget_frac=0.02))
     assert res['name'] == 'O_rgb.glb'
+
+
+# --- --objects-dir -------------------------------------------------------------
+
+@pytest.mark.parametrize('text, expected', [
+    ('', ''), ('voyager', 'voyager'), ('voyager/', 'voyager'),
+    ('/data/voyager/', 'data/voyager'), ('data\\voyager', 'data/voyager')])
+def test_objects_dir_accepts_relative_folders(text, expected):
+    assert file_prep.objects_dir(text) == expected
+
+
+@pytest.mark.parametrize('text', ['..', 'a/../b', 'a//b', 'my objects', 'C:x',
+                                  'tmp', 'TMP/x'])
+def test_objects_dir_refuses_others(text):
+    with pytest.raises(file_prep.argparse.ArgumentTypeError):
+        file_prep.objects_dir(text)
+
+
+def test_objects_dir_cli_error(capsys):
+    with pytest.raises(SystemExit):
+        file_prep._build_parser().parse_args(
+            ['-i', 'x.json', '--objects-dir', '../up'])
+    assert 'relative folder' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('objects_dir, folder', [('', 'O'),
+                                                 ('voyager', 'voyager/O')])
+def test_process_object_puts_the_object_in_objects_dir(
+        monkeypatch, tmp_path, objects_dir, folder):
+    def variant(object_cfg, var, *, prefix, obj_out_dir, **kwargs):
+        name = f'{prefix}_{var["suffix"]}.glb'
+        (obj_out_dir / name).write_bytes(b'glb')
+        return {'uri': name, 'name': name, 'thumb_src': None}
+
+    monkeypatch.setattr(file_prep, 'process_variant', variant)
+    monkeypatch.setattr(file_prep, '_render_thumbnail', lambda *a: True)
+    opts = SimpleNamespace(objects_dir=objects_dir, thumbnails=True,
+                           prune=False)
+    out = tmp_path / 'out'
+    _, leaf = file_prep.process_object(
+        {'id': 'O', 'title': 'O', 'variants': [{'suffix': 'rgb', 'obj': 'o'}]},
+        data_root=tmp_path, out_dir=out, tmp_dir=tmp_path / 'tmp', opts=opts)
+    assert leaf['manifest'] == f'{folder}/manifest.json'
+    assert leaf['thumb'] == f'{folder}/O_thumb.jpg'
+    assert (out / folder / 'O_rgb.glb').is_file()
+    assert (out / folder / 'manifest.json').is_file()
